@@ -425,27 +425,34 @@ await sock.sendMessage(chatId, conteudo);
 }
 
 async function enviarPacoteDeFigurinhas(sock, chatId, figurinhas, nomePack, publisher = 'COGB-AI') {
-if (!Array.isArray(figurinhas) || !figurinhas.length) {
-throw new Error('O pack não possui figurinhas.');
-}
+  if (!Array.isArray(figurinhas) || !figurinhas.length) {
+    throw new Error('O pack não possui figurinhas.');
+  }
 
-const stickers = figurinhas.map((item) => ({
-data: item.buffer || item,
-emojis: item.emojis || ['🙂'],
-isAnimated: Boolean(item.isAnimated),
-}));
+  // Prepara os stickers garantindo o formato correto exigido pelo Baileys
+  const stickers = figurinhas.map((item) => ({
+    url: '', // Evita erro de tipo indefinido
+    data: item.buffer || item,
+    emojis: item.emojis || ['🙂'],
+    isAnimated: Boolean(item.isAnimated),
+  }));
 
-const capa = stickers[0].data;
+  const capa = stickers[0].data;
 
-return await sock.sendMessage(chatId, {
-stickerPack: {
-name: String(nomePack || 'Meu Pack').slice(0, 100),
-publisher: String(publisher || 'COGB-AI').slice(0, 100),
-description: 'Pack criado pelo Chaim-Bot',
-cover: capa,
-stickers,
-},
-});
+  try {
+    return await sock.sendMessage(chatId, {
+      stickerPack: {
+        name: String(nomePack || 'Meu Pack').slice(0, 100),
+        publisher: String(publisher || 'COGB-AI').slice(0, 100),
+        description: 'Pack criado pelo Chaim-Bot',
+        cover: capa,
+        stickers,
+      },
+    });
+  } catch (err) {
+    console.log('⚠️ Formato nativo de pack rejeitado pelo Baileys:', err.message);
+    throw err; // Dispara para o bloco try/catch principal fazer o envio individual sem quebrar
+  }
 }
 
 async function finalizarPackCriado(sock, chatId, chaveEspera) {
