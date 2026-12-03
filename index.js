@@ -1045,7 +1045,7 @@ async function iniciarBot() {
   sock.ev.on('contacts.upsert', (contatos) => contatos.forEach(salvarContato));
   sock.ev.on('contacts.update', (contatos) => contatos.forEach(salvarContato));
 
-  async function pedirAutorizacaoDoGrupo(chatId, nomeGrupo) {
+  async function pedirAutorizacaoDoGrupo(chatId, nomeGrupo, autorId = null) {
     if (estado.temStatusRegistrado(chatId)) return;
 
     estado.definirStatusGrupo(chatId, 'pendente');
@@ -1059,8 +1059,14 @@ async function iniciarBot() {
 
     if (ADMIN_NUMBER) {
       try {
+        const numeroAutor = autorId ? numeroBaseJid(autorId) : '';
+        const infoAutor = numeroAutor
+          ? `\n👤 *Quem mandou o link / adicionou:* +${numeroAutor} (@${numeroAutor})\n💬 *Falar com a pessoa:* https://wa.me/${numeroAutor}`
+          : `\n👤 *Quem adicionou:* Não identificado (adicionado direto no grupo)`;
+
         await enviarMsg(sock, `${ADMIN_NUMBER}@s.whatsapp.net`, {
-          text: `🤖 Fui adicionado no grupo *"${nomeGrupo}"*.\n\nPermite minha entrada nesse grupo? Responda *SIM* ou *NÃO*.`,
+          text: `🤖 *SOLICITAÇÃO DE GRUPO / COMUNIDADE*\n\n📌 *Grupo:* "${nomeGrupo}"${infoAutor}\n\nVocê permite minha entrada e funcionamento nesse grupo?\n\nResponda:\n✅ *Aceitar* (ou *Sim*) — para ativar os comandos\n❌ *Recusar* (ou *Não*) — para eu sair automaticamente`,
+          ...(autorId && autorId.includes('@') ? { mentions: [autorId] } : {}),
         });
       } catch (err) {
         console.log('Erro ao mandar DM de autorização pro admin:', err.message);
@@ -1088,7 +1094,7 @@ async function iniciarBot() {
         nomeGrupo = metadata.subject || nomeGrupo;
       } catch (err) {}
 
-      await pedirAutorizacaoDoGrupo(evento.id, nomeGrupo);
+      await pedirAutorizacaoDoGrupo(evento.id, nomeGrupo, evento.author || null);
     } catch (err) {
       console.log('Erro ao processar entrada em grupo:', err.message);
     }
@@ -1183,7 +1189,7 @@ async function iniciarBot() {
 
           try {
             await sock.groupAcceptInviteV4(remetenteId, convite);
-            await pedirAutorizacaoDoGrupo(grupoJid, nomeGrupo);
+            await pedirAutorizacaoDoGrupo(grupoJid, nomeGrupo, remetenteId);
             await enviarMsg(sock, chatId, {
               text: `✅ Entrei no grupo *"${nomeGrupo}"*! Vou pedir autorização antes de ativar minhas funções lá.`,
             });
@@ -2056,7 +2062,7 @@ ${novo.emoji} *${novo.nome}* — Nível ${novo.level}
               nomeGrupo = metadata.subject || nomeGrupo;
             } catch (err) {}
 
-            await pedirAutorizacaoDoGrupo(novoGrupoId, nomeGrupo);
+            await pedirAutorizacaoDoGrupo(novoGrupoId, nomeGrupo, remetenteId);
             await enviarMsg(sock, chatId, {
               text: `✅ Entrei no grupo *"${nomeGrupo}"*! Vou pedir autorização antes de ativar minhas funções lá.`,
             });
@@ -2069,14 +2075,14 @@ ${novo.emoji} *${novo.nome}* — Nível ${novo.level}
           continue;
         }
 
-        const remetenteBase = remetenteId.split('@')[0];
-        const ehAdmin = ADMIN_NUMBER && remetenteBase === ADMIN_NUMBER;
+        const remetenteBase = numeroBaseJid(remetenteId);
+        const ehAdmin = ADMIN_NUMBER && remetenteBase === numeroBaseJid(ADMIN_NUMBER);
 
         if (!isGroup && ehAdmin) {
           const grupoPendente = estado.proximoDaFila();
           if (grupoPendente) {
             const resposta = texto.trim().toLowerCase();
-            const respostasSim = ['sim', 's', 'autorizo', 'autorizado', 'pode', 'aceito', 'ok'];
+            const respostasSim = ['sim', 's', 'autorizo', 'autorizado', 'pode', 'aceito', 'aceitar', 'ok'];
             const respostasNao = ['não', 'nao', 'n', 'negar', 'negado', 'recusar', 'recuso'];
 
             if (respostasSim.includes(resposta)) {
@@ -2100,7 +2106,7 @@ ${novo.emoji} *${novo.nome}* — Nível ${novo.level}
               } catch (err) {
                 console.log('Erro ao sair do grupo:', err.message);
               }
-              await enviarMsg(sock, chatId, { text: '🚫 Beleza, saí do grupo.' });
+              await enviarMsg(sock, chatId, { text: '🚫 Beleza, recusei e já saí do grupo automaticamente.' });
               continue;
             }
           }
