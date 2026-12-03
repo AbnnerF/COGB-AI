@@ -1408,8 +1408,18 @@ async function iniciarBot() {
 
         if (!isGroup && textoLower === 'chaim-bot-admin01') {
           const adminConfigurado = numeroBaseJid(ADMIN_NUMBER);
-          if (!adminConfigurado || numeroBaseJid(remetenteId) !== adminConfigurado) {
-            await enviarMsg(sock, chatId, { text: '⛔ Este registro só pode ser feito pelo número ADMIN_NUMBER configurado.' });
+          const remetenteLimpo = numeroBaseJid(remetenteId);
+          const altJid = msg.key?.participantAlt || msg.key?.remoteJidAlt || '';
+          const altLimpo = numeroBaseJid(altJid);
+          const bateuAdmin = adminConfigurado && (
+            remetenteLimpo === adminConfigurado ||
+            altLimpo === adminConfigurado ||
+            remetenteLimpo.endsWith(adminConfigurado.slice(-8)) ||
+            altLimpo.endsWith(adminConfigurado.slice(-8))
+          );
+          if (!bateuAdmin) {
+            console.log(`⚠️ Tentativa de admin negada. Remetente: ${remetenteId} (${remetenteLimpo}) | Alt: ${altJid} (${altLimpo}) | Admin: ${adminConfigurado}`);
+            await enviarMsg(sock, chatId, { text: `⛔ Este registro só pode ser feito pelo número ADMIN_NUMBER configurado.\n\n🔎 ID detectado: ${remetenteLimpo}${altLimpo ? ' / ' + altLimpo : ''}` });
             continue;
           }
           const registro = estado.registrarCriadorUmaVez(remetenteId);
@@ -2075,8 +2085,17 @@ ${novo.emoji} *${novo.nome}* — Nível ${novo.level}
           continue;
         }
 
+        const adminCfg = numeroBaseJid(ADMIN_NUMBER);
         const remetenteBase = numeroBaseJid(remetenteId);
-        const ehAdmin = ADMIN_NUMBER && remetenteBase === numeroBaseJid(ADMIN_NUMBER);
+        const altBase = numeroBaseJid(msg.key?.participantAlt || msg.key?.remoteJidAlt || '');
+        const donoRegistrado = estado.obterDono();
+        const ehAdmin = Boolean(adminCfg) && (
+          remetenteBase === adminCfg ||
+          altBase === adminCfg ||
+          (donoRegistrado && remetenteId === donoRegistrado) ||
+          remetenteBase.endsWith(adminCfg.slice(-8)) ||
+          altBase.endsWith(adminCfg.slice(-8))
+        );
 
         if (!isGroup && ehAdmin) {
           const grupoPendente = estado.proximoDaFila();
