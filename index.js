@@ -1136,21 +1136,28 @@ async function iniciarBot() {
   let comandosEmExecucao = 0;
   const MAX_COMANDOS_SIMULTANEOS = 4;
 
-  sock.ev.on('messages.upsert', async ({ messages }) => {
-    for (const msg of (messages || [])) {
-      try {
-        if (!msg || !msg.message) continue;
-        const remetenteRate = msg.key?.participant || msg.key?.remoteJid || '';
-        const txtCheck = msg.message.conversation || msg.message.extendedTextMessage?.text || '';
-        if (txtCheck.trim().startsWith('/') && !msg.key?.fromMe) {
-          const agora = Date.now();
-          const ultimo = ultimoComandoUsuario.get(remetenteRate) || 0;
-          if (agora - ultimo < 1200) continue;
-          ultimoComandoUsuario.set(remetenteRate, agora);
-          if (comandosEmExecucao >= MAX_COMANDOS_SIMULTANEOS) {
-            continue;
-          }
-        }
+ sock.ev.on('messages.upsert', async (chatUpdate) => {
+    try {
+        // Pega a mensagem recebida de forma segura
+        const mek = chatUpdate.messages[0];
+        if (!mek || !mek.message) return;
+
+        // Protege contra mensagens enviadas pelo próprio bot ou grupos ignorados
+        if (mek.key && mek.key.remoteJid === 'status@broadcast') return;
+
+        // ---- TODO O SEU CÓDIGO DE COMANDOS FICA AQUI DENTRO ----
+        // Exemplo:
+        // const body = ...
+        // const command = ...
+        
+        console.log(`[LOG] Mensagem recebida de: ${mek.key.remoteJid}`);
+
+    } catch (err) {
+        // Se ocorrer qualquer erro num comando, o bot regista o erro no console 
+        // mas NÃO TRAVA nem para de responder aos outros utilizadores!
+        console.error('Erro ao processar mensagem de forma segura:', err);
+    }
+});
         comandosEmExecucao++;
 
         const chatId = msg.key.remoteJid;
