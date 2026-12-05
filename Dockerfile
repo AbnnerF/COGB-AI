@@ -2,29 +2,35 @@ FROM node:20-bookworm-slim
 
 WORKDIR /app
 
-# Dependências do bot e ferramentas usadas por áudio/stickers.
-# O Git é necessário para evitar falha do npm quando alguma dependência
-# ou metadado do projeto precisar ser resolvido pelo npm.
+# Instala apenas dependências essenciais do sistema (sem o ffmpeg pesado do apt)
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
        ca-certificates \
        git \
        python3 \
        python3-pip \
-       ffmpeg \
+       curl \
+       xz-utils \
        webp \
     && rm -rf /var/lib/apt/lists/* \
     && python3 -m pip install --break-system-packages --no-cache-dir --upgrade yt-dlp
 
+# Baixa e instala o ffmpeg estático oficial (muito mais leve, rápido e sem travar o build)
+RUN curl -L https://www.johnvansickle.com/ffmpeg/releases/ffmpeg-release-amd64-static.tar.xz -o ffmpeg.tar.xz \
+    && tar -xf ffmpeg.tar.xz \
+    && cp ffmpeg-*-amd64-static/ffmpeg /usr/local/bin/ \
+    && cp ffmpeg-*-amd64-static/ffprobe /usr/local/bin/ \
+    && rm -rf ffmpeg*
+
 COPY package.json ./
 COPY .npmrc ./
 
-# Não usa package-lock antigo do projeto e instala somente dependências de produção.
+# Instala as dependências do Node.js
 RUN npm install --omit=dev
 
 COPY . .
 
 RUN ls -la /app && test -f /app/index.js
 
-# node direto (sem npm) e heap limitado: o plano grátis do Deplexo tem só 128 MB de RAM
+# Executa o bot
 CMD ["node", "index.js"]
