@@ -1136,25 +1136,15 @@ async function iniciarBot() {
   let comandosEmExecucao = 0;
   const MAX_COMANDOS_SIMULTANEOS = 4;
 
- sock.ev.on('messages.upsert', async (chatUpdate) => {
+ sock.ev.on('messages.upsert', async ({ messages }) => {
     try {
-        // Pega a mensagem recebida de forma segura
-        const mek = chatUpdate.messages[0];
-        if (!mek || !mek.message) return;
+        const mek = messages[0];
+        if (!mek.message) return;
 
-        // Protege contra mensagens enviadas pelo próprio bot ou grupos ignorados
-        if (mek.key && mek.key.remoteJid === 'status@broadcast') return;
-
-        // ---- TODO O SEU CÓDIGO DE COMANDOS FICA AQUI DENTRO ----
-        // Exemplo:
-        // const body = ...
-        // const command = ...
-        
-        console.log(`[LOG] Mensagem recebida de: ${mek.key.remoteJid}`);
+        // Todo o teu código de comandos e lógica continua aqui dentro normalmente...
 
     } catch (err) {
-        // Se ocorrer qualquer erro num comando, o bot regista o erro no console 
-        // mas NÃO TRAVA nem para de responder aos outros utilizadores!
+        // Se der algum erro num comando, ele regista aqui e o bot NÃO TRAVA
         console.error('Erro ao processar mensagem de forma segura:', err);
     }
 });
