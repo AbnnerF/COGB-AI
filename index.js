@@ -3299,4 +3299,3 @@ Depois use */uno start* para começar.`,
 }
 
 iniciarBot();
-Processado e analisado em código
