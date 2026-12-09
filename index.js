@@ -1137,19 +1137,22 @@ async function iniciarBot() {
   const MAX_COMANDOS_SIMULTANEOS = 4;
 
  sock.ev.on('messages.upsert', async ({ messages }) => {
-    try {
-        const mek = messages[0];
-        if (!mek.message) return;
-
-        // Todo o teu código de comandos e lógica continua aqui dentro normalmente...
-
-    } catch (err) {
-        // Se der algum erro num comando, ele regista aqui e o bot NÃO TRAVA
-        console.error('Erro ao processar mensagem de forma segura:', err);
-    }
-});
+    for (const msg of (messages || [])) {
+      try {
+        if (!msg || !msg.message) continue;
+        const remetenteRate = msg.key?.participant || msg.key?.remoteJid || '';
+        const txtCheck = msg.message.conversation || msg.message.extendedTextMessage?.text || '';
+        if (txtCheck.trim().startsWith('/') && !msg.key?.fromMe) {
+          const agora = Date.now();
+          const ultimo = ultimoComandoUsuario.get(remetenteRate) || 0;
+          if (agora - ultimo < 1200) continue;
+          ultimoComandoUsuario.set(remetenteRate, agora);
+          if (comandosEmExecucao >= MAX_COMANDOS_SIMULTANEOS) {
+            continue;
+          }
+        }
         comandosEmExecucao++;
-
+        
         const chatId = msg.key.remoteJid;
         const isGroup = chatId.endsWith('@g.us');
 
