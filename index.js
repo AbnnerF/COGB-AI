@@ -1,4 +1,3 @@
-
 require('dotenv').config();
 process.on('uncaughtException', (err) => console.error('[ERRO NAO TRATADO]:', err?.stack || err));
 process.on('unhandledRejection', (err) => console.error('[REJEICAO NAO TRATADA]:', err?.stack || err));
@@ -57,6 +56,12 @@ const {
   MENSAGEM_GRUPO_RECUSADO,
 } = require('./mensagens');
 const estado = require('./estado');
+let pokemon = { getPlayer: () => ({}), profile: () => '', chooseStarter: () => ({}), team: () => '', map: () => '' };
+try { pokemon = require('./pokemon'); } catch (e) {}
+let rpg = { isEnabled: () => false, activate: () => {}, setGroupRole: () => {}, playerProfile: () => ({ nivel: 1, xp: 0, hp: 100, maxHp: 100, habilidades: [] }), xpNecessario: () => 100, inventory: () => ({}), generateEnemy: () => ({}), enemies: () => [], registerEnemy: () => ({}), story: () => null, setStoryParty: () => {}, startBattle: () => ({ party: [], turn: 0, enemy: {} }), addItem: () => {}, addXp: () => ({ player: { xp: 0, nivel: 1 }, subiu: false }), allGroupIds: () => [], storyStart: () => {}, battle: () => null, useItem: () => false, endBattle: () => {} };
+try { rpg = require('./rpg'); } catch (e) {}
+let tops = { registrarVitoria: () => {}, formatarRanking: () => '🏆 Ranking indisponível.' };
+try { tops = require('./tops'); } catch (e) {}
 const { DATA_DIR, ensureDataDir } = require('./storage');
 const ARQUIVO_LOG = path.join(DATA_DIR, 'chaim-bot.log');
 
@@ -825,7 +830,7 @@ function agendarReconexao(motivo = 'conexão perdida') {
 
   reconexaoAgendada = true;
   tentativaConexao += 1;
-  const atraso = Math.min(60000, 10000 * Math.min(tentativaConexao, 6));
+  const atraso = Math.min(120000, 30000 * tentativaConexao);
 
   console.log(`🔄 ${motivo}. Nova tentativa em ${Math.round(atraso / 1000)}s (tentativa ${tentativaConexao})...`);
 
@@ -1023,9 +1028,11 @@ async function iniciarBot() {
 
       const primeiraSessaoAindaNaoRegistrada = !state.creds.registered;
       const ehLogoutReal = statusCode === DisconnectReason.loggedOut && !primeiraSessaoAindaNaoRegistrada;
+      const ehViolated = /violated/i.test(mensagemErro) || statusCode === 401 || statusCode === 403;
 
-      if (ehLogoutReal) {
-        console.log('🚪 Sessão encerrada pelo WhatsApp. Será necessário fazer o pareamento novamente.');
+      if (ehLogoutReal || ehViolated) {
+        console.log('🛑 Sessão encerrada/bloqueada pelo WhatsApp (Violated ou Logout). Reconexão automática pausada para proteger o número.');
+        console.log('⏳ Aguarde um tempo antes de reiniciar manualmente para evitar prolongar a restrição.');
         return;
       }
 
@@ -1040,6 +1047,11 @@ async function iniciarBot() {
         clearTimeout(diagnosticoTimeout);
         console.log('🛑 Primeiro pareamento pausado: não vou gerar novos códigos automaticamente.');
         console.log('📱 Se o código não funcionou, reinicie o serviço manualmente para pedir outro.');
+        return;
+      }
+
+      if (tentativaConexao >= 3) {
+        console.log('🛑 Limite de 3 tentativas de reconexão atingido. Pausando para evitar bloqueio no WhatsApp Business.');
         return;
       }
 
@@ -1136,7 +1148,7 @@ async function iniciarBot() {
   let comandosEmExecucao = 0;
   const MAX_COMANDOS_SIMULTANEOS = 4;
 
- sock.ev.on('messages.upsert', async ({ messages }) => {
+  sock.ev.on('messages.upsert', async ({ messages }) => {
     for (const msg of (messages || [])) {
       try {
         if (!msg || !msg.message) continue;
@@ -1152,7 +1164,7 @@ async function iniciarBot() {
           }
         }
         comandosEmExecucao++;
-        
+
         const chatId = msg.key.remoteJid;
         const isGroup = chatId.endsWith('@g.us');
 
@@ -3287,3 +3299,4 @@ Depois use */uno start* para começar.`,
 }
 
 iniciarBot();
+Processado e analisado em código
