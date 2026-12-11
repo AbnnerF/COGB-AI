@@ -1144,9 +1144,71 @@ async function iniciarBot() {
     }
   });
 
-  const ultimoComandoUsuario = new Map();
+  
+// Controle de memória para evitar reinícios por excesso de RAM
+const MAX_CONTATOS_CACHE = 1500;
+const MAX_CONVERSAS_BOT = 100;
+const MAX_RATE_LIMIT_ENTRIES = 2000;
+
+function limparCachesMemoria() {
+  try {
+    const contatoKeys = Object.keys(contatosCache);
+    if (contatoKeys.length > MAX_CONTATOS_CACHE) {
+      for (const k of contatoKeys.slice(0, contatoKeys.length - MAX_CONTATOS_CACHE)) {
+        delete contatosCache[k];
+      }
+    }
+
+    const agora = Date.now();
+    for (const [chatId, c] of Object.entries(conversasBot)) {
+      if (!c || (agora - (c.ultimaMensagem || 0)) > 6 * 60 * 60 * 1000) {
+        delete conversasBot[chatId];
+        clearTimeout(botSilencioTimers[chatId]);
+        delete botSilencioTimers[chatId];
+        delete botCooldownAte[chatId];
+      }
+    }
+
+    const convKeys = Object.keys(conversasBot);
+    if (convKeys.length > MAX_CONVERSAS_BOT) {
+      for (const k of convKeys.slice(0, convKeys.length - MAX_CONVERSAS_BOT)) {
+        delete conversasBot[k];
+      }
+    }
+
+    if (ultimoComandoUsuario.size > MAX_RATE_LIMIT_ENTRIES) {
+      let removidos = 0;
+      const excesso = ultimoComandoUsuario.size - MAX_RATE_LIMIT_ENTRIES;
+      for (const key of ultimoComandoUsuario.keys()) {
+        ultimoComandoUsuario.delete(key);
+        removidos++;
+        if (removidos >= excesso) break;
+      }
+    }
+
+    // Limpa arquivos temporários antigos do yt-dlp no tmpdir
+    const tmpFiles = fs.readdirSync(os.tmpdir());
+    for (const fname of tmpFiles) {
+      if (fname.startsWith('yt-dlp') || fname.startsWith('cogb-')) {
+        const full = path.join(os.tmpdir(), fname);
+        try {
+          const st = fs.statSync(full);
+          if (agora - st.mtimeMs > 15 * 60 * 1000) {
+            fs.rmSync(full, { recursive: true, force: true });
+          }
+        } catch (_) {}
+      }
+    }
+  } catch (e) {
+    console.log('Aviso ao limpar cache de memória:', e?.message || e);
+  }
+}
+
+setInterval(limparCachesMemoria, 5 * 60 * 1000);
+
+const ultimoComandoUsuario = new Map();
   let comandosEmExecucao = 0;
-  const MAX_COMANDOS_SIMULTANEOS = 4;
+  const MAX_COMANDOS_SIMULTANEOS = 2;
 
   sock.ev.on('messages.upsert', async ({ messages }) => {
     for (const msg of (messages || [])) {
@@ -1159,6 +1221,10 @@ async function iniciarBot() {
           const ultimo = ultimoComandoUsuario.get(remetenteRate) || 0;
           if (agora - ultimo < 1200) continue;
           ultimoComandoUsuario.set(remetenteRate, agora);
+          if (ultimoComandoUsuario.size > MAX_RATE_LIMIT_ENTRIES) {
+            const firstKey = ultimoComandoUsuario.keys().next().value;
+            if (firstKey) ultimoComandoUsuario.delete(firstKey);
+          }
           if (comandosEmExecucao >= MAX_COMANDOS_SIMULTANEOS) {
             continue;
           }
