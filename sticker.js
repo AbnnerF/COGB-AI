@@ -10,7 +10,7 @@ async function criarFigurinha(buffer, opcoes = {}) {
       pack: opcoes.pack || 'Chaim Bot',
       author: opcoes.author || 'Cogb-AI',
       type: opcoes.animada ? StickerTypes.CROPPED : StickerTypes.FULL,
-      quality: 65,
+      quality: 60,
     });
 
     return await sticker.toBuffer();
