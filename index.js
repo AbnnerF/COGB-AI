@@ -20,6 +20,70 @@ const AUTH_DIR = process.env.AUTH_DIR
 
 const BOT_NUMBER = process.env.BOT_NUMBER || '';
 
+process.on('unhandledRejection', (reason) => {
+  console.error('⚠️ [UNHANDLED REJECTION]:', reason?.message || reason);
+});
+
+process.on('uncaughtException', (err) => {
+  console.error('❌ [UNCAUGHT EXCEPTION]:', err?.stack || err);
+});
+
+function limparArquivosTmpESessaoAntiga(dir) {
+  try {
+    if (!fs.existsSync(dir)) return;
+    const arquivos = fs.readdirSync(dir);
+
+    for (const nome of arquivos) {
+      const fullPath = path.join(dir, nome);
+      try {
+        const stat = fs.statSync(fullPath);
+        if (!stat.isFile()) continue;
+
+        if (nome.endsWith('.tmp') || nome.endsWith('.log')) {
+          fs.unlinkSync(fullPath);
+        }
+      } catch (_) {}
+    }
+
+    const chaves = arquivos.filter((nome) =>
+      nome.startsWith('pre-key-') ||
+      nome.startsWith('session-') ||
+      nome.startsWith('sender-key-')
+    );
+
+    if (chaves.length > 250) {
+      const ordenados = chaves
+        .map((nome) => {
+          const fullPath = path.join(dir, nome);
+          let mtimeMs = 0;
+          try {
+            mtimeMs = fs.statSync(fullPath).mtimeMs;
+          } catch (_) {}
+          return { fullPath, mtimeMs };
+        })
+        .sort((a, b) => a.mtimeMs - b.mtimeMs);
+
+      const removerQtd = ordenados.length - 150;
+      for (let i = 0; i < removerQtd; i++) {
+        try {
+          fs.unlinkSync(ordenados[i].fullPath);
+        } catch (_) {}
+      }
+      console.log(`🧹 Limpeza em ${AUTH_DIR}: removidos ${removerQtd} arquivos antigos de sessão.`);
+    }
+  } catch (err) {
+    console.error('⚠️ Erro ao limpar arquivos antigos:', err?.message || err);
+  }
+}
+
+async function streamToBuffer(stream) {
+  const chunks = [];
+  for await (const chunk of stream) {
+    chunks.push(chunk);
+  }
+  return Buffer.concat(chunks);
+}
+
 async function baixarMidia(msg) {
   const m = msg.message || {};
   const quoted = m.extendedTextMessage?.contextInfo?.quotedMessage;
@@ -43,16 +107,10 @@ async function baixarMidia(msg) {
   return null;
 }
 
-async function streamToBuffer(stream) {
-  const chunks = [];
-  for await (const chunk of stream) {
-    chunks.push(chunk);
-  }
-  return Buffer.concat(chunks);
-}
-
 async function iniciarBot() {
   fs.mkdirSync(AUTH_DIR, { recursive: true });
+  limparArquivosTmpESessaoAntiga(AUTH_DIR);
+
   const { state, saveCreds } = await useMultiFileAuthState(AUTH_DIR);
 
   let version;
@@ -71,7 +129,18 @@ async function iniciarBot() {
     syncFullHistory: false,
   });
 
-  sock.ev.on('creds.update', saveCreds);
+  sock.ev.on('creds.update', async () => {
+    try {
+      await saveCreds();
+    } catch (err) {
+      if (err?.code === 'ENOSPC') {
+        console.error('❌ Disco cheio (ENOSPC) ao salvar sessão em', AUTH_DIR);
+        limparArquivosTmpESessaoAntiga(AUTH_DIR);
+      } else {
+        console.error('⚠️ Erro ao salvar credenciais:', err?.message || err);
+      }
+    }
+  });
 
   let solicitouCodigo = false;
 
