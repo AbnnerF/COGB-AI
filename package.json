@@ -1,6 +1,7 @@
 {
   "name": "chaim-bot-base",
   "version": "1.0.0",
+  "description": "Bot WhatsApp com Baileys e figurinhas",
   "main": "index.js",
   "scripts": {
     "start": "node index.js"
