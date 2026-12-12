@@ -14,7 +14,7 @@ const {
 } = require('@whiskeysockets/baileys');
 const { criarFigurinha } = require('./sticker');
 
-// Usa /tmp/cogb-ai-auth por padrão para não travar no volume /data lotado
+// Usa /tmp/cogb-ai-auth para não travar no volume /data cheio
 const AUTH_DIR = process.env.AUTH_DIR
   ? path.resolve(process.env.AUTH_DIR)
   : '/tmp/cogb-ai-auth';
@@ -108,6 +108,8 @@ async function iniciarBot() {
   fs.mkdirSync(AUTH_DIR, { recursive: true });
   limparArquivosTmpESessaoAntiga(AUTH_DIR);
 
+  console.log('📁 Pasta de autenticação ativa:', AUTH_DIR);
+
   const { state, saveCreds } = await useMultiFileAuthState(AUTH_DIR);
 
   let version;
@@ -165,7 +167,7 @@ async function iniciarBot() {
     }
 
     if (connection === 'open') {
-      console.log('Bot conectado ao WhatsApp! Pasta de sessão:', AUTH_DIR);
+      console.log('✅ Bot conectado ao WhatsApp!');
     }
   });
 
