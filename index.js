@@ -14,9 +14,10 @@ const {
 } = require('@whiskeysockets/baileys');
 const { criarFigurinha } = require('./sticker');
 
+// Usa /tmp/cogb-ai-auth por padrão para não travar no volume /data lotado
 const AUTH_DIR = process.env.AUTH_DIR
   ? path.resolve(process.env.AUTH_DIR)
-  : (fs.existsSync('/data') ? '/data/cogb-ai-auth' : path.join(__dirname, 'auth_info'));
+  : '/tmp/cogb-ai-auth';
 
 const BOT_NUMBER = process.env.BOT_NUMBER || '';
 
@@ -38,7 +39,6 @@ function limparArquivosTmpESessaoAntiga(dir) {
       try {
         const stat = fs.statSync(fullPath);
         if (!stat.isFile()) continue;
-
         if (nome.endsWith('.tmp') || nome.endsWith('.log')) {
           fs.unlinkSync(fullPath);
         }
@@ -51,7 +51,7 @@ function limparArquivosTmpESessaoAntiga(dir) {
       nome.startsWith('sender-key-')
     );
 
-    if (chaves.length > 250) {
+    if (chaves.length > 200) {
       const ordenados = chaves
         .map((nome) => {
           const fullPath = path.join(dir, nome);
@@ -63,17 +63,14 @@ function limparArquivosTmpESessaoAntiga(dir) {
         })
         .sort((a, b) => a.mtimeMs - b.mtimeMs);
 
-      const removerQtd = ordenados.length - 150;
+      const removerQtd = ordenados.length - 120;
       for (let i = 0; i < removerQtd; i++) {
         try {
           fs.unlinkSync(ordenados[i].fullPath);
         } catch (_) {}
       }
-      console.log(`🧹 Limpeza em ${AUTH_DIR}: removidos ${removerQtd} arquivos antigos de sessão.`);
     }
-  } catch (err) {
-    console.error('⚠️ Erro ao limpar arquivos antigos:', err?.message || err);
-  }
+  } catch (_) {}
 }
 
 async function streamToBuffer(stream) {
@@ -133,12 +130,7 @@ async function iniciarBot() {
     try {
       await saveCreds();
     } catch (err) {
-      if (err?.code === 'ENOSPC') {
-        console.error('❌ Disco cheio (ENOSPC) ao salvar sessão em', AUTH_DIR);
-        limparArquivosTmpESessaoAntiga(AUTH_DIR);
-      } else {
-        console.error('⚠️ Erro ao salvar credenciais:', err?.message || err);
-      }
+      console.error('⚠️ Erro ao salvar credenciais:', err?.message || err);
     }
   });
 
@@ -173,7 +165,7 @@ async function iniciarBot() {
     }
 
     if (connection === 'open') {
-      console.log('Bot conectado ao WhatsApp!');
+      console.log('Bot conectado ao WhatsApp! Pasta de sessão:', AUTH_DIR);
     }
   });
 
