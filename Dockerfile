@@ -12,7 +12,8 @@ RUN npm install --omit=dev
 
 COPY . .
 
-RUN mkdir -p /data/cogb-ai-auth
+RUN mkdir -p /data/cogb-ai-auth /tmp
 ENV AUTH_DIR=/data/cogb-ai-auth
+ENV TMPDIR=/tmp
 
 CMD ["npm", "start"]
