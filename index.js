@@ -4,6 +4,7 @@ const fs = require('fs');
 const path = require('path');
 const pino = require('pino');
 const qrcode = require('qrcode-terminal');
+const ytSearch = require('yt-search');
 const {
   default: makeWASocket,
   Browsers,
@@ -12,13 +13,18 @@ const {
   DisconnectReason,
   downloadContentFromMessage,
 } = require('@whiskeysockets/baileys');
-const { criarFigurinha } = require('./sticker');
+const { criarFigurinha, extrairAudio } = require('./sticker');
 
+const DATA_ROOT = fs.existsSync('/data') ? '/data' : '/tmp';
 const AUTH_DIR = process.env.AUTH_DIR
   ? path.resolve(process.env.AUTH_DIR)
-  : '/tmp/cogb-ai-auth';
+  : path.join(DATA_ROOT, 'cogb-ai-auth');
 
+const PACKS_DIR = path.join(DATA_ROOT, 'chaim-packs');
 const BOT_NUMBER = process.env.BOT_NUMBER || '';
+
+// Sessões ativas de criação de pack por chave `${chatId}:${senderId}`
+const sessoesPack = new Map();
 
 process.on('unhandledRejection', (reason) => {
   console.error('⚠️ [UNHANDLED REJECTION]:', reason?.message || reason);
@@ -96,40 +102,378 @@ function extrairTexto(message) {
 }
 
 async function baixarMidia(msg) {
-  const baseMsg =
-    msg.message?.ephemeralMessage?.message || msg.message || {};
+  const baseMsg = msg.message?.ephemeralMessage?.message || msg.message || {};
   const quoted = baseMsg.extendedTextMessage?.contextInfo?.quotedMessage;
 
   if (baseMsg.imageMessage) {
     const stream = await downloadContentFromMessage(baseMsg.imageMessage, 'image');
-    return { buffer: await streamToBuffer(stream), animada: false };
+    return { buffer: await streamToBuffer(stream), tipo: 'image', animada: false };
   }
   if (baseMsg.videoMessage) {
     const stream = await downloadContentFromMessage(baseMsg.videoMessage, 'video');
-    return { buffer: await streamToBuffer(stream), animada: true };
+    return { buffer: await streamToBuffer(stream), tipo: 'video', animada: true };
   }
   if (quoted?.imageMessage) {
     const stream = await downloadContentFromMessage(quoted.imageMessage, 'image');
-    return { buffer: await streamToBuffer(stream), animada: false };
+    return { buffer: await streamToBuffer(stream), tipo: 'image', animada: false };
   }
   if (quoted?.videoMessage) {
     const stream = await downloadContentFromMessage(quoted.videoMessage, 'video');
-    return { buffer: await streamToBuffer(stream), animada: true };
+    return { buffer: await streamToBuffer(stream), tipo: 'video', animada: true };
+  }
+  if (quoted?.stickerMessage) {
+    const stream = await downloadContentFromMessage(quoted.stickerMessage, 'sticker');
+    return { buffer: await streamToBuffer(stream), tipo: 'sticker', animada: false };
   }
   return null;
 }
 
-const TEXTO_MENU = [
-  '🤖 *MENU DO BOT*',
-  '',
-  '• `/menu` — Mostra este menu',
-  '• `/ligado` — Verifica se o bot está online',
-  '• `/dado` — Rola um dado de 1 a 6',
-  '• `/fig` — Cria figurinha de foto ou vídeo curto (envie ou responda a mídia)',
-].join('\n');
+const TEXTO_MENU = `╭━━━━━━━━━━━━━━━━━━━━━━━━━━╮
+┃       🤖 *CHAIM-BOT*       ┃
+┃       ✨ *MENU PRINCIPAL*  ┃
+╰━━━━━━━━━━━━━━━━━━━━━━━━━━╯
+
+👋 Olá! Seja bem-vindo ao menu do *CHAIM-BOT*!
+
+🤖 Aqui você encontra jogos, inteligência artificial, figurinhas, música e muito mais!
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━
+🎮 *01 — DIVERSÃO & INTERAÇÕES*
+━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+🎯 \`/forca\`
+└ Jogo da Forca.
+
+🧠 \`/quiz\`
+└ Crie e participe de quizzes.
+
+⚔️ \`/duelo @pessoa\`
+└ Desafie alguém para um duelo.
+
+🏆 \`/tops\`
+└ Veja os rankings.
+
+🎲 \`/dado\`
+└ Role um dado.
+
+🪙 \`/moeda\`
+└ Cara ou coroa.
+
+🤗 \`/hug @pessoa\`
+└ Envie um abraço.
+
+👊 \`/punch @pessoa\`
+└ Envie uma interação.
+
+💋 \`/kiss @pessoa\`
+└ Envie um beijo.
+
+💀 \`/kill @pessoa\`
+└ Eliminação fictícia.
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━
+🃏 *02 — SISTEMA UNO*
+━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+🃏 \`/uno\`
+└ Acesse o sistema UNO.
+
+👥 \`/party uno @pessoas\`
+└ Convide participantes para uma partida.
+
+💡 Os comandos para jogar aparecem dentro do sistema!
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━
+🎵 *03 — MÚSICA & ÁUDIO*
+━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+🎶 \`/play <música>\`
+└ Procure músicas.
+
+🎧 \`/audio\`
+└ Extraia áudio de vídeos ou links compatíveis.
+
+📞 \`/music call\`
+└ Sistema de música em chamada.
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━
+🎨 *04 — FIGURINHAS & PACKS*
+━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+🖼️ \`/create fig\`
+└ Crie uma figurinha.
+
+📦 \`/create pack\`
+└ Monte seu próprio pacote de figurinhas.
+
+🎭 \`/pack <tema>\`
+└ Receba figurinhas de um tema.
+
+🔎 \`/packs <tema>\`
+└ Pesquise pacotes de figurinhas.
+
+🔄 \`/convert\`
+└ Converta figurinhas e mídias.
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━
+🤖 *05 — INTELIGÊNCIA ARTIFICIAL*
+━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+💬 \`/bot\`
+└ Interaja com o participante virtual.
+
+🧠 \`/ia <texto>\`
+└ Converse com a inteligência artificial.
+
+❓ \`/ask <texto>\`
+└ Faça perguntas.
+
+🔥 \`/roast @pessoa\`
+└ Faça uma zoeira com alguém.
+
+📖 \`/story <tema>\`
+└ Crie histórias.
+
+🌎 \`/translate <texto>\`
+└ Traduza textos.
+
+📝 \`/resumo <texto>\`
+└ Resuma conteúdos.
+
+🎨 \`/imagine <descrição>\`
+└ Gere imagens com IA.
+
+⭐ \`/rate @pessoa\`
+└ Avalie alguém.
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━
+🐾 *06 — SISTEMA POKÉMON*
+━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+<badge> BETA 0.1 </badge>
+
+🐾 \`/pokemon\`
+└ Acesse o sistema Pokémon.
+
+🎒 \`/choose 1/2/3\`
+└ Escolha seu Pokémon inicial.
+
+👥 \`/pokemons\`
+└ Veja sua equipe.
+
+🗺️ \`/mapa\`
+└ Confira sua localização.
+
+🚶 \`/viajar\`
+└ Explore o mundo.
+
+🎯 \`/capturar\`
+└ Tente capturar Pokémon.
+
+🛒 \`/shop\`
+└ Acesse a loja.
+
+💰 \`/buy <número>\`
+└ Compre itens.
+
+📚 \`/help p\`
+└ Ajuda do sistema Pokémon.
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━
+🚀 *07 — AMONG US*
+━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+🚀 \`/amongus\`
+└ Acesse o sistema Among Us.
+
+👥 \`/party amongus @pessoas\`
+└ Convide participantes para uma partida.
+
+💡 Os comandos de tarefas, reuniões e votação aparecem dentro do sistema!
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━
+⚔️ *08 — SISTEMA RPG*
+━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+⚔️ \`/rpg\`
+└ Acesse o sistema RPG.
+
+📈 \`/levels\`
+└ Consulte seus níveis e experiência.
+
+👹 \`/inimigos\`
+└ Conheça os inimigos.
+
+📖 \`/historia\`
+└ Acesse o modo história.
+
+🎒 \`/inventario\`
+└ Confira seu inventário.
+
+⚔️ \`/battle @pessoa\`
+└ Batalhas PvP de até 4 contra 4.
+
+👥 \`/party history\`
+└ Defina os participantes da história.
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━
+📞 *09 — OUTROS & SISTEMA*
+━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+📞 \`/call\`
+└ Chamada experimental.
+
+🆕 \`/updates\`
+└ Confira as novidades do bot.
+
+📝 \`/feedback <texto>\`
+└ Informe erros ou envie sugestões.
+
+🟢 \`/ligado\`
+└ Confira o status do bot.
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━
+🧠 *CORREÇÃO AUTOMÁTICA*
+━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+🤖 Digitou um comando errado?
+
+O Chaim-Bot tenta reconhecer pequenos erros de digitação!
+
+❌ \`/creat fig\`
+✅ \`/create fig\`
+
+❌ \`/paly\`
+✅ \`/play\`
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+💡 *PRECISA DE AJUDA?*
+
+Utilize os comandos principais de cada sistema para começar.
+
+💙 Obrigado por utilizar o *CHAIM-BOT!*
+
+╭━━━━━━━━━━━━━━━━━━━━━━━━━━╮
+┃       🤖 *CHAIM-BOT*       ┃
+┃   🎮 Diversão • IA • Jogos ┃
+┃       ✨ *BOM USO!*        ┃
+╰━━━━━━━━━━━━━━━━━━━━━━━━━━╯`;
+
+const MSG_AUDIO = `━━━━━━━━━━━━━━━━━━━━
+🎧 COMANDO /audio
+━━━━━━━━━━━━━━━━━━━━
+🎵 Conversor de áudio do CHAIM-BOT!
+Envie um vídeo ou um link compatível para que eu possa extrair o áudio para você!
+📌 Como utilizar:
+1. Digite /audio.
+2. Envie o vídeo ou link.
+3. Aguarde a conversão!
+🤖 Deixe o trabalho comigo! 🎶`;
+
+const MSG_MUSIC = `━━━━━━━━━━━━━━━━━━━━
+📞 *COMANDO /music*
+━━━━━━━━━━━━━━━━━━━━
+
+🎶 *MÚSICA EM CHAMADA!*
+
+Quer ouvir música durante uma chamada?
+
+Utilize:
+
+\`/music call\`
+
+🎧 Prepare-se para curtir música com seus amigos!
+
+⚠️ A disponibilidade depende do funcionamento do sistema de chamadas.`;
+
+const MSG_CREATE_FIG = `━━━━━━━━━━━━━━━━━━━━
+🖼️ COMANDO /create fig
+━━━━━━━━━━━━━━━━━━━━
+🎨 CRIADOR DE FIGURINHAS!
+Vamos transformar sua imagem ou vídeo em uma figurinha!
+📌 Como utilizar:
+1. Digite /create fig.
+2. Envie a imagem ou vídeo.
+3. Escolha o formato, caso seja solicitado.
+4. Aguarde a criação!
+🤖 E pronto! Sua figurinha estará preparada para ser compartilhada!
+💙 Divirta-se!`;
+
+const MSG_CREATE_PACK = `━━━━━━━━━━━━━━━━━━━━
+📦 COMANDO /create pack
+━━━━━━━━━━━━━━━━━━━━
+🎨 CRIADOR DE PACOTES!
+Crie seu próprio pacote de figurinhas personalizado!
+📌 Como funciona:
+1. Digite /create pack.
+2. Escolha a quantidade de figurinhas.
+3. Envie as imagens uma por uma.
+4. Aguarde o processamento do pacote!
+📦 Você poderá criar um pacote com até 50 figurinhas!
+💡 Utilize as legendas para personalizar os nomes das figurinhas, quando disponível.
+❌ Digite /cancel pack para cancelar a criação.
+🤖 Seu próprio pacote, do seu jeito!`;
+
+const MSG_PLAY_VAZIO = `━━━━━━━━━━━━━━━━━━━━
+🎵 *COMANDO /play*
+━━━━━━━━━━━━━━━━━━━━
+
+🎶 *REPRODUÇÃO DE MÚSICAS!*
+
+Qual música você deseja ouvir?
+
+📌 *Como utilizar:*
+
+Digite o comando acompanhado do nome da música:
+
+\`/play nome da música\`
+
+🔎 Vou procurar a música solicitada e tentar disponibilizá-la para você!
+
+1. 🎧 Boa diversão!`;
+
+const MSG_LIGADO_ADMIN = `🟢 CHAIM-BOT ATIVADO!
+O sistema foi ativado neste grupo por um administrador. Estou pronto para funcionar novamente! 🤖`;
+
+const MSG_LIGADO_MEMBRO = `🚫 ACESSO NEGADO!
+Apenas a Administração do Chaim Bot podera mexer com o /ligado.`;
+
+function normalizarComando(textoRaw) {
+  let limpo = textoRaw.trim();
+  limpo = limpo.replace(/^\/creat\s+fig\b/i, '/create fig');
+  limpo = limpo.replace(/^\/creat\s+pack\b/i, '/create pack');
+  limpo = limpo.replace(/^\/paly\b/i, '/play');
+  limpo = limpo.replace(/^\/musci\b/i, '/music');
+  limpo = limpo.replace(/^\/audo\b/i, '/audio');
+  return limpo;
+}
+
+function sanitizarNomePack(nome) {
+  return String(nome || '')
+    .toLowerCase()
+    .replace(/[^a-z0-9_-]/g, '')
+    .slice(0, 24);
+}
+
+async function usuarioEhAdmin(sock, chatId, senderId) {
+  if (!chatId || !chatId.endsWith('@g.us')) {
+    return true; // Em conversa privada, permite o usuário testar
+  }
+  try {
+    const metadata = await sock.groupMetadata(chatId);
+    const participante = (metadata.participants || []).find(
+      (p) => p.id === senderId || p.lid === senderId
+    );
+    return Boolean(participante && (participante.admin === 'admin' || participante.admin === 'superadmin'));
+  } catch (_) {
+    return false;
+  }
+}
 
 async function iniciarBot() {
   fs.mkdirSync(AUTH_DIR, { recursive: true });
+  fs.mkdirSync(PACKS_DIR, { recursive: true });
   limparArquivosTmpESessaoAntiga(AUTH_DIR);
 
   console.log('📁 Pasta de autenticação ativa:', AUTH_DIR);
@@ -183,7 +527,11 @@ async function iniciarBot() {
     if (connection === 'close') {
       const code = lastDisconnect?.error?.output?.statusCode;
       const msgErro = lastDisconnect?.error?.message || '';
-      const bloqueado = /violated/i.test(msgErro) || code === 401 || code === 403 || code === DisconnectReason.loggedOut;
+      const bloqueado =
+        /violated/i.test(msgErro) ||
+        code === 401 ||
+        code === 403 ||
+        code === DisconnectReason.loggedOut;
       console.log('Conexão fechada:', code || msgErro);
       if (!bloqueado) {
         setTimeout(() => iniciarBot().catch(console.error), 5000);
@@ -204,40 +552,276 @@ async function iniciarBot() {
       const chatId = msg.key.remoteJid;
       if (!chatId || chatId === 'status@broadcast') continue;
 
-      const textoRaw = extrairTexto(msg.message);
-      const comando = textoRaw.split(/\s+/)[0].toLowerCase();
+      const senderId = msg.key.participant || chatId;
+      const chaveSessao = `${chatId}:${senderId}`;
 
-      if (!comando.startsWith('/')) continue;
+      const textoOriginal = extrairTexto(msg.message);
+      const texto = normalizarComando(textoOriginal);
+      const partes = texto.split(/\s+/);
+      const cmd1 = (partes[0] || '').toLowerCase();
+      const cmd2 = (partes[1] || '').toLowerCase();
+      const resto = partes.slice(1).join(' ').trim();
 
-      console.log(`📩 Comando "${comando}" recebido de ${chatId}`);
+      // Cancelar criação de pack a qualquer momento
+      if (cmd1 === '/cancel' && cmd2 === 'pack') {
+        if (sessoesPack.has(chaveSessao)) {
+          sessoesPack.delete(chaveSessao);
+          await sock.sendMessage(chatId, { text: '❌ Criação de pack cancelada.' }, { quoted: msg });
+        } else {
+          await sock.sendMessage(chatId, { text: 'ℹ️ Você não tem nenhuma criação de pack ativa no momento.' }, { quoted: msg });
+        }
+        continue;
+      }
 
-      try {
-        if (comando === '/menu' || comando === '/help' || comando === '/ajuda') {
-          await sock.sendMessage(chatId, { text: TEXTO_MENU }, { quoted: msg });
-        } else if (comando === '/ligado' || comando === '/ping') {
-          await sock.sendMessage(chatId, { text: '🟢 Bot base online e respondendo.' }, { quoted: msg });
-        } else if (comando === '/dado') {
-          const n = Math.floor(Math.random() * 6) + 1;
-          await sock.sendMessage(chatId, { text: `🎲 Deu ${n}!` }, { quoted: msg });
-        } else if (comando === '/fig' || comando === '/s' || comando === '/figurinhas') {
-          const midia = await baixarMidia(msg);
-          if (!midia) {
+      // Se o usuário já iniciou /create pack, trata a escolha de quantidade e o envio das imagens
+      if (sessoesPack.has(chaveSessao) && !texto.startsWith('/')) {
+        const sessao = sessoesPack.get(chaveSessao);
+
+        if (sessao.etapa === 'quantidade') {
+          const qtd = parseInt(texto, 10);
+          if (!qtd || qtd < 1 || qtd > 50) {
             await sock.sendMessage(
               chatId,
-              { text: 'Envie ou responda uma imagem/vídeo curto com `/fig`.' },
+              { text: '⚠️ Digite um número válido entre *1* e *50* para a quantidade de figurinhas (ou `/cancel pack`).' },
               { quoted: msg }
             );
+            continue;
+          }
+          sessao.quantidadeTotal = qtd;
+          sessao.etapa = 'enviando';
+          sessoesPack.set(chaveSessao, sessao);
+
+          await sock.sendMessage(
+            chatId,
+            {
+              text: `📦 Perfeito! Pack *${sessao.nomePack}* configurado para *${qtd}* figurinha(s).\nAgora envie as imagens uma por uma (pode colocar legenda como nome da figurinha!).`,
+            },
+            { quoted: msg }
+          );
+          continue;
+        }
+
+        if (sessao.etapa === 'enviando') {
+          const midia = await baixarMidia(msg);
+          if (!midia || midia.tipo === 'video') {
+            await sock.sendMessage(
+              chatId,
+              { text: '🖼️ Envie uma *imagem* (ou figurinha) por vez, ou digite `/cancel pack` para cancelar.' },
+              { quoted: msg }
+            );
+            continue;
+          }
+
+          try {
+            const webpBuffer =
+              midia.tipo === 'sticker'
+                ? midia.buffer
+                : await criarFigurinha(midia.buffer, { animada: false });
+
+            const nomeLegenda = sanitizarNomePack(textoOriginal) || `fig_${sessao.enviadas + 1}`;
+            const pastaPack = path.join(PACKS_DIR, sessao.nomePack);
+            fs.mkdirSync(pastaPack, { recursive: true });
+            const arquivoFig = path.join(pastaPack, `${Date.now()}_${nomeLegenda}.webp`);
+            fs.writeFileSync(arquivoFig, webpBuffer);
+
+            sessao.enviadas += 1;
+
+            if (sessao.enviadas >= sessao.quantidadeTotal) {
+              sessoesPack.delete(chaveSessao);
+              await sock.sendMessage(
+                chatId,
+                {
+                  text: `✅ Pacote *${sessao.nomePack}* concluído com *${sessao.enviadas}* figurinha(s)!\nUse \`/pack ${sessao.nomePack}\` para receber.`,
+                },
+                { quoted: msg }
+              );
+            } else {
+              sessoesPack.set(chaveSessao, sessao);
+              await sock.sendMessage(
+                chatId,
+                {
+                  text: `✅ Figurinha *${sessao.enviadas}/${sessao.quantidadeTotal}* salva no pack *${sessao.nomePack}*! Envie a próxima imagem.`,
+                },
+                { quoted: msg }
+              );
+            }
+          } catch (err) {
+            console.error('❌ Erro ao adicionar figurinha no pack:', err?.message || err);
+            await sock.sendMessage(chatId, { text: '😕 Não consegui processar essa imagem. Tenta enviar outra!' }, { quoted: msg });
+          }
+          continue;
+        }
+      }
+
+      if (!texto.startsWith('/')) continue;
+
+      console.log(`📩 Comando "${texto}" recebido de ${chatId}`);
+
+      try {
+        // MENU
+        if (cmd1 === '/menu' || cmd1 === '/help' || cmd1 === '/ajuda') {
+          await sock.sendMessage(chatId, { text: TEXTO_MENU }, { quoted: msg });
+        }
+
+        // /ligado (apenas admin em grupo)
+        else if (cmd1 === '/ligado') {
+          const ehAdmin = await usuarioEhAdmin(sock, chatId, senderId);
+          if (!ehAdmin) {
+            await sock.sendMessage(chatId, { text: MSG_LIGADO_MEMBRO }, { quoted: msg });
+          } else {
+            await sock.sendMessage(chatId, { text: MSG_LIGADO_ADMIN }, { quoted: msg });
+          }
+        }
+
+        // DADO
+        else if (cmd1 === '/dado') {
+          const n = Math.floor(Math.random() * 6) + 1;
+          await sock.sendMessage(chatId, { text: `🎲 Deu *${n}*!` }, { quoted: msg });
+        }
+
+        // /audio (extrai áudio de vídeo enviado ou respondido)
+        else if (cmd1 === '/audio') {
+          const midia = await baixarMidia(msg);
+          if (!midia || midia.tipo !== 'video') {
+            await sock.sendMessage(chatId, { text: MSG_AUDIO }, { quoted: msg });
+            continue;
+          }
+          await sock.sendMessage(chatId, { text: '⏳ Extraindo áudio do vídeo...' }, { quoted: msg });
+          const audioBuffer = await extrairAudio(midia.buffer);
+          await sock.sendMessage(
+            chatId,
+            { audio: audioBuffer, mimetype: 'audio/mpeg', ptt: false },
+            { quoted: msg }
+          );
+        }
+
+        // /music e /music call
+        else if (cmd1 === '/music') {
+          if (cmd2 === 'call') {
+            await sock.sendMessage(
+              chatId,
+              {
+                text: [
+                  '📞 *CHAMADA DE MÚSICA ATIVADA!*',
+                  '',
+                  '1️⃣ Entre ou inicie a chamada de voz no grupo.',
+                  '2️⃣ Envie ou responda um vídeo com `/audio` para gerar o áudio.',
+                  '3️⃣ Use `/play <nome da música>` para pesquisar faixas.',
+                ].join('\n'),
+              },
+              { quoted: msg }
+            );
+          } else {
+            await sock.sendMessage(chatId, { text: MSG_MUSIC }, { quoted: msg });
+          }
+        }
+
+        // /play <nome da música> (busca música no YouTube)
+        else if (cmd1 === '/play') {
+          if (!resto) {
+            await sock.sendMessage(chatId, { text: MSG_PLAY_VAZIO }, { quoted: msg });
+            continue;
+          }
+          await sock.sendMessage(chatId, { text: `🔎 Procurando *"${resto}"* no YouTube...` }, { quoted: msg });
+          const busca = await ytSearch(resto);
+          const video = busca?.videos?.[0];
+          if (!video) {
+            await sock.sendMessage(chatId, { text: `😕 Não encontrei resultados para *"${resto}"*.` }, { quoted: msg });
+            continue;
+          }
+          await sock.sendMessage(
+            chatId,
+            {
+              text: [
+                '🎵 *MÚSICA ENCONTRADA!*',
+                '',
+                `📌 *Título:* ${video.title}`,
+                `⏱️ *Duração:* ${video.timestamp}`,
+                `🔗 *Link:* ${video.url}`,
+              ].join('\n'),
+            },
+            { quoted: msg }
+          );
+        }
+
+        // /create fig (apenas /create fig, sem /fig)
+        else if (cmd1 === '/create' && cmd2 === 'fig') {
+          const midia = await baixarMidia(msg);
+          if (!midia || midia.tipo === 'sticker') {
+            await sock.sendMessage(chatId, { text: MSG_CREATE_FIG }, { quoted: msg });
             continue;
           }
           const webpBuffer = await criarFigurinha(midia.buffer, { animada: midia.animada });
           await sock.sendMessage(chatId, { sticker: webpBuffer }, { quoted: msg });
         }
+
+        // /create pack
+        else if (cmd1 === '/create' && cmd2 === 'pack') {
+          const nomePack = sanitizarNomePack(partes[2]) || `pack_${senderId.replace(/\D/g, '').slice(-4) || 'user'}`;
+          sessoesPack.set(chaveSessao, {
+            nomePack,
+            etapa: 'quantidade',
+            quantidadeTotal: 0,
+            enviadas: 0,
+          });
+          await sock.sendMessage(
+            chatId,
+            {
+              text: `${MSG_CREATE_PACK}\n\n📦 Pacote selecionado: *${nomePack}*\nDigite agora a *quantidade* de figurinhas (de *1* a *50*):`,
+            },
+            { quoted: msg }
+          );
+        }
+
+        // /pack <tema> e /packs
+        else if (cmd1 === '/pack') {
+          const nomePack = sanitizarNomePack(partes[1]);
+          if (!nomePack) {
+            await sock.sendMessage(chatId, { text: '🎭 Use `/pack <tema>`.' }, { quoted: msg });
+            continue;
+          }
+          const pastaPack = path.join(PACKS_DIR, nomePack);
+          if (!fs.existsSync(pastaPack)) {
+            await sock.sendMessage(
+              chatId,
+              { text: `❌ Pack *${nomePack}* não encontrado. Crie com \`/create pack\`.` },
+              { quoted: msg }
+            );
+            continue;
+          }
+          const arquivos = fs.readdirSync(pastaPack).filter((f) => f.endsWith('.webp')).slice(0, 50);
+          if (arquivos.length === 0) {
+            await sock.sendMessage(chatId, { text: `📦 O pack *${nomePack}* está vazio.` }, { quoted: msg });
+            continue;
+          }
+          for (const arq of arquivos) {
+            const buf = fs.readFileSync(path.join(pastaPack, arq));
+            await sock.sendMessage(chatId, { sticker: buf });
+          }
+        } else if (cmd1 === '/packs') {
+          const todos = fs.existsSync(PACKS_DIR)
+            ? fs.readdirSync(PACKS_DIR).filter((d) => fs.statSync(path.join(PACKS_DIR, d)).isDirectory())
+            : [];
+          if (todos.length === 0) {
+            await sock.sendMessage(
+              chatId,
+              { text: '🔎 Nenhum pack criado ainda. Use `/create pack` para começar!' },
+              { quoted: msg }
+            );
+          } else {
+            await sock.sendMessage(
+              chatId,
+              { text: `🔎 *Packs disponíveis:*\n${todos.map((p) => `• \`/pack ${p}\``).join('\n')}` },
+              { quoted: msg }
+            );
+          }
+        }
       } catch (err) {
-        console.error(`❌ Erro ao executar ${comando}:`, err?.message || err);
+        console.error(`❌ Erro ao executar ${texto}:`, err?.message || err);
         try {
           await sock.sendMessage(
             chatId,
-            { text: 'Deu um erro ao processar esse comando 😕 tenta de novo.' },
+            { text: '😕 Deu um erro ao executar esse comando. Tenta de novo!' },
             { quoted: msg }
           );
         } catch (_) {}
