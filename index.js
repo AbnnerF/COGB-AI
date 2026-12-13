@@ -25,7 +25,44 @@ const PACKS_DIR = '/tmp/chaim-packs';
 // Força modo QR Code ignorando qualquer sobra de BOT_NUMBER no ambiente
 const BOT_NUMBER = '';
 
+// Pausa mínima de 1 segundo entre envios para evitar "Aguardando mensagem..."
+const DELAY_ENVIO_MS = 1100;
+
+const GIPHY_API_KEY = String(process.env.GIPHY_API_KEY || '').trim();
+
+const TERMOS_GIPHY = {
+  kiss: ['anime kiss', 'cute kiss'],
+  hug: ['anime hug', 'warm hug'],
+  punch: ['anime punch', 'punch reaction'],
+};
+
+const GIFS_BACKUP = {
+  kiss: [
+    'https://media.tenor.com/m/03B0K0m1q0EAAAAC/anime-kiss.mp4',
+    'https://media.tenor.com/m/7C4u0k4Q8yAAAAAC/kiss-anime.mp4',
+  ],
+  hug: [
+    'https://media.tenor.com/m/9e7b1m6R8w4AAAAC/anime-hug.mp4',
+    'https://media.tenor.com/m/6u4T2v5X1pIAAAAC/hug-anime.mp4',
+  ],
+  punch: [
+    'https://media.tenor.com/m/4w8T1n2K9mEAAAAC/anime-punch.mp4',
+    'https://media.tenor.com/m/8p3L5x7V2qAAAAAC/punch-anime.mp4',
+  ],
+};
+
 const sessoesPack = new Map();
+const jogosForca = new Map();
+const filaEnvioPorChat = new Map();
+
+const PALAVRAS_FORCA = [
+  { palavra: 'JAVASCRIPT', dica: 'Linguagem muito usada em bots e web' },
+  { palavra: 'FIGURINHA', dica: 'Sticker do WhatsApp' },
+  { palavra: 'POKEMON', dica: 'Criaturas de bolso e batalhas' },
+  { palavra: 'TECLADO', dica: 'Periférico para digitar' },
+  { palavra: 'AMIZADE', dica: 'Laço entre amigos no grupo' },
+  { palavra: 'GALAXIA', dica: 'Conjunto enorme de estrelas' },
+];
 
 process.on('unhandledRejection', (reason) => {
   console.error('⚠️ [UNHANDLED REJECTION]:', reason?.message || reason);
@@ -34,6 +71,100 @@ process.on('unhandledRejection', (reason) => {
 process.on('uncaughtException', (err) => {
   console.error('❌ [UNCAUGHT EXCEPTION]:', err?.stack || err);
 });
+
+function esperar(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+// Serializa os envios por chat com espera de >= 1s para não atropelar chaves/sessões
+function enviarSeguro(sock, chatId, conteudo, opcoes = {}) {
+  const anterior = filaEnvioPorChat.get(chatId) || Promise.resolve();
+  const tarefa = anterior
+    .catch(() => {})
+    .then(async () => {
+      await esperar(DELAY_ENVIO_MS);
+      return sock.sendMessage(chatId, conteudo, opcoes);
+    });
+
+  const limpa = tarefa.catch(() => {});
+  filaEnvioPorChat.set(chatId, limpa);
+  return tarefa;
+}
+
+function sortearBackup(tipo) {
+  const lista = GIFS_BACKUP[tipo] || [];
+  if (!lista.length) return null;
+  return lista[Math.floor(Math.random() * lista.length)];
+}
+
+async function buscarGifNaGiphy(tipo) {
+  const termos = TERMOS_GIPHY[tipo] || [];
+  if (!GIPHY_API_KEY || !termos.length || typeof fetch !== 'function') {
+    return null;
+  }
+
+  const query = termos[Math.floor(Math.random() * termos.length)];
+  const url = new URL('https://api.giphy.com/v1/gifs/search');
+  url.searchParams.set('api_key', GIPHY_API_KEY);
+  url.searchParams.set('q', query);
+  url.searchParams.set('limit', '25');
+  url.searchParams.set('offset', '0');
+  url.searchParams.set('rating', 'g');
+  url.searchParams.set('lang', 'en');
+  url.searchParams.set('bundle', 'messaging_non_clips');
+
+  const controller = new AbortController();
+  const timeoutId = setTimeout(() => controller.abort(), 7000);
+
+  try {
+    const resp = await fetch(url.toString(), { signal: controller.signal });
+    if (!resp.ok) return null;
+
+    const data = await resp.json();
+    const candidatos = (data?.data || [])
+      .map(
+        (item) =>
+          item?.images?.mp4?.mp4 ||
+          item?.images?.downsized_medium?.url ||
+          item?.images?.original?.url
+      )
+      .filter((u) => typeof u === 'string' && u.startsWith('https://'));
+
+    if (!candidatos.length) return null;
+    return candidatos[Math.floor(Math.random() * candidatos.length)];
+  } catch (err) {
+    console.error(`⚠️ Erro na busca GIPHY (${tipo}):`, err?.message || err);
+    return null;
+  } finally {
+    clearTimeout(timeoutId);
+  }
+}
+
+async function enviarGifInteracao(sock, chatId, msg, tipo, frase, mentions) {
+  const urlGiphy = await buscarGifNaGiphy(tipo);
+  const urlsParaTentar = [urlGiphy, sortearBackup(tipo)].filter(Boolean);
+
+  for (const urlMidia of urlsParaTentar) {
+    try {
+      await enviarSeguro(
+        sock,
+        chatId,
+        {
+          video: { url: urlMidia },
+          gifPlayback: true,
+          caption: frase,
+          mentions,
+        },
+        { quoted: msg }
+      );
+      return;
+    } catch (err) {
+      console.error(`⚠️ Falha ao enviar GIF (${tipo}) de ${urlMidia}:`, err?.message || err);
+    }
+  }
+
+  await enviarSeguro(sock, chatId, { text: frase, mentions }, { quoted: msg });
+}
 
 function limparArquivosTmpESessaoAntiga(dir) {
   try {
@@ -112,6 +243,29 @@ function extrairTexto(message) {
     message.ephemeralMessage?.message?.videoMessage?.caption ||
     ''
   ).trim();
+}
+
+function extrairAlvo(msg, texto) {
+  const baseMsg = msg.message?.ephemeralMessage?.message || msg.message || {};
+  const ext = baseMsg.extendedTextMessage;
+  const mencionados = ext?.contextInfo?.mentionedJid || [];
+  if (mencionados.length > 0) {
+    return mencionados[0];
+  }
+  const participanteCitado = ext?.contextInfo?.participant;
+  if (participanteCitado) {
+    return participanteCitado;
+  }
+  const matchNumero = texto.match(/@(\d{7,16})/);
+  if (matchNumero) {
+    return `${matchNumero[1]}@s.whatsapp.net`;
+  }
+  return null;
+}
+
+function formatarTag(jid) {
+  if (!jid) return 'alguém';
+  return `@${String(jid).split('@')[0].split(':')[0]}`;
 }
 
 async function baixarMidia(msg) {
@@ -470,6 +624,31 @@ function sanitizarNomeArquivo(nome) {
     .slice(0, 24);
 }
 
+function removerAcentos(str) {
+  return String(str || '')
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toUpperCase();
+}
+
+function renderizarForca(jogo) {
+  const exibicao = jogo.palavra
+    .split('')
+    .map((ch) => (jogo.letrasTentadas.has(ch) ? ch : '_'))
+    .join(' ');
+  const erradas = Array.from(jogo.letrasTentadas).filter((ch) => !jogo.palavra.includes(ch));
+  return [
+    '🎯 *JOGO DA FORCA*',
+    '',
+    `💡 *Dica:* ${jogo.dica}`,
+    `🔤 *Palavra:* \`${exibicao}\``,
+    `❤️ *Vidas restantes:* ${jogo.vidas}`,
+    `❌ *Letras erradas:* ${erradas.length ? erradas.join(', ') : 'nenhuma'}`,
+    '',
+    'Envie uma letra ou digite `/forca <letra>` para jogar!',
+  ].join('\n');
+}
+
 async function usuarioEhAdmin(sock, chatId, senderId) {
   if (!chatId || !chatId.endsWith('@g.us')) {
     return true;
@@ -509,6 +688,10 @@ async function iniciarBot() {
     console.log('📱 Número configurado para pareamento:', BOT_NUMBER);
   } else {
     console.log('📷 Modo QR Code ativado (BOT_NUMBER vazio/removido).');
+  }
+
+  if (!GIPHY_API_KEY) {
+    console.log('⚠️ GIPHY_API_KEY não definida; usando GIFs de backup.');
   }
 
   const { state, saveCreds } = await useMultiFileAuthState(pastaAuthAtiva);
@@ -618,9 +801,10 @@ async function iniciarBot() {
       if (cmd1 === '/cancel' && cmd2 === 'pack') {
         if (sessoesPack.has(chaveSessao)) {
           sessoesPack.delete(chaveSessao);
-          await sock.sendMessage(chatId, { text: '❌ Criação de pack cancelada.' }, { quoted: msg });
+          await enviarSeguro(sock, chatId, { text: '❌ Criação de pack cancelada.' }, { quoted: msg });
         } else {
-          await sock.sendMessage(
+          await enviarSeguro(
+            sock,
             chatId,
             { text: 'ℹ️ Você não tem nenhuma criação de pack ativa no momento.' },
             { quoted: msg }
@@ -635,7 +819,8 @@ async function iniciarBot() {
         if (sessao.etapa === 'quantidade') {
           const qtd = parseInt(texto, 10);
           if (!qtd || qtd < 1 || qtd > 50) {
-            await sock.sendMessage(
+            await enviarSeguro(
+              sock,
               chatId,
               {
                 text: '⚠️ Digite um número válido entre *1* e *50* (ou `/cancel pack`).',
@@ -648,14 +833,15 @@ async function iniciarBot() {
           sessao.etapa = 'enviando';
           sessoesPack.set(chaveSessao, sessao);
 
-          await sock.sendMessage(chatId, { text: MSG_CREATE_PACK_IMAGENS }, { quoted: msg });
+          await enviarSeguro(sock, chatId, { text: MSG_CREATE_PACK_IMAGENS }, { quoted: msg });
           continue;
         }
 
         if (sessao.etapa === 'enviando') {
           const midia = await baixarMidia(msg);
           if (!midia || midia.tipo === 'video') {
-            await sock.sendMessage(
+            await enviarSeguro(
+              sock,
               chatId,
               {
                 text: '🖼️ Envie uma *imagem* (ou figurinha) por vez, ou digite `/cancel pack` para cancelar.',
@@ -683,7 +869,7 @@ async function iniciarBot() {
 
             if (sessao.enviadas >= sessao.quantidadeTotal) {
               sessoesPack.delete(chaveSessao);
-              await sock.sendMessage(chatId, { text: 'Carregando pacote...' }, { quoted: msg });
+              await enviarSeguro(sock, chatId, { text: 'Carregando pacote...' }, { quoted: msg });
 
               const nomeSlug =
                 sanitizarNomeArquivo(sessao.nomePack) ||
@@ -697,16 +883,17 @@ async function iniciarBot() {
                 const arquivoFig = path.join(pastaPack, `${Date.now()}_${i + 1}_${slugItem}.webp`);
                 fs.writeFileSync(arquivoFig, item.buffer);
 
-                await sock.sendMessage(chatId, { sticker: item.buffer });
-                await sock.sendMessage(chatId, { text: `🏷️ *${item.nome}*` });
+                await enviarSeguro(sock, chatId, { sticker: item.buffer });
+                await enviarSeguro(sock, chatId, { text: `🏷️ *${item.nome}*` });
               }
 
-              await sock.sendMessage(chatId, {
+              await enviarSeguro(sock, chatId, {
                 text: `✅ Pacote *${sessao.nomePack}* enviado com *${sessao.itens.length}* figurinha(s)!`,
               });
             } else {
               sessoesPack.set(chaveSessao, sessao);
-              await sock.sendMessage(
+              await enviarSeguro(
+                sock,
                 chatId,
                 {
                   text: `✅ Figurinha *${sessao.enviadas}/${sessao.quantidadeTotal}* recebida! Envie a próxima imagem.`,
@@ -716,7 +903,8 @@ async function iniciarBot() {
             }
           } catch (err) {
             console.error('❌ Erro ao adicionar figurinha no pack:', err?.message || err);
-            await sock.sendMessage(
+            await enviarSeguro(
+              sock,
               chatId,
               { text: '😕 Não consegui processar essa imagem. Tenta enviar outra!' },
               { quoted: msg }
@@ -726,39 +914,165 @@ async function iniciarBot() {
         }
       }
 
+      if (!texto.startsWith('/') && jogosForca.has(chatId) && /^[a-zA-ZÀ-ÿ]$/.test(texto)) {
+        const jogo = jogosForca.get(chatId);
+        const letra = removerAcentos(texto).slice(0, 1);
+        if (jogo.letrasTentadas.has(letra)) {
+          await enviarSeguro(
+            sock,
+            chatId,
+            { text: `ℹ️ A letra *${letra}* já foi tentada!` },
+            { quoted: msg }
+          );
+          continue;
+        }
+        jogo.letrasTentadas.add(letra);
+        if (!jogo.palavra.includes(letra)) {
+          jogo.vidas -= 1;
+        }
+        const venceu = jogo.palavra.split('').every((ch) => jogo.letrasTentadas.has(ch));
+        if (venceu) {
+          jogosForca.delete(chatId);
+          await enviarSeguro(
+            sock,
+            chatId,
+            { text: `🎉 Parabéns! Você acertou a palavra *${jogo.palavra}*!` },
+            { quoted: msg }
+          );
+        } else if (jogo.vidas <= 0) {
+          jogosForca.delete(chatId);
+          await enviarSeguro(
+            sock,
+            chatId,
+            { text: `💀 Fim de jogo! A palavra era *${jogo.palavra}*.` },
+            { quoted: msg }
+          );
+        } else {
+          await enviarSeguro(sock, chatId, { text: renderizarForca(jogo) }, { quoted: msg });
+        }
+        continue;
+      }
+
       if (!texto.startsWith('/')) continue;
 
       console.log(`📩 Comando "${texto}" recebido de ${chatId}`);
 
       try {
         if (cmd1 === '/menu' || cmd1 === '/help' || cmd1 === '/ajuda') {
-          await sock.sendMessage(chatId, { text: TEXTO_MENU }, { quoted: msg });
+          await enviarSeguro(sock, chatId, { text: TEXTO_MENU }, { quoted: msg });
         } else if (cmd1 === '/ligado') {
           const ehAdmin = await usuarioEhAdmin(sock, chatId, senderId);
           if (!ehAdmin) {
-            await sock.sendMessage(chatId, { text: MSG_LIGADO_MEMBRO }, { quoted: msg });
+            await enviarSeguro(sock, chatId, { text: MSG_LIGADO_MEMBRO }, { quoted: msg });
           } else {
-            await sock.sendMessage(chatId, { text: MSG_LIGADO_ADMIN }, { quoted: msg });
+            await enviarSeguro(sock, chatId, { text: MSG_LIGADO_ADMIN }, { quoted: msg });
           }
         } else if (cmd1 === '/dado') {
           const n = Math.floor(Math.random() * 6) + 1;
-          await sock.sendMessage(chatId, { text: `🎲 Deu *${n}*!` }, { quoted: msg });
+          await enviarSeguro(sock, chatId, { text: `🎲 Deu *${n}*!` }, { quoted: msg });
+        } else if (cmd1 === '/moeda') {
+          const resultado = Math.random() < 0.5 ? 'Cara' : 'Coroa';
+          await enviarSeguro(sock, chatId, { text: `🪙 Deu *${resultado}*!` }, { quoted: msg });
+        } else if (cmd1 === '/kiss' || cmd1 === '/hug' || cmd1 === '/punch') {
+          const alvo = extrairAlvo(msg, texto);
+          const autorTag = formatarTag(senderId);
+          const alvoTag = alvo ? formatarTag(alvo) : 'alguém';
+          const mentions = alvo ? [senderId, alvo] : [senderId];
+
+          if (cmd1 === '/kiss') {
+            await enviarGifInteracao(
+              sock,
+              chatId,
+              msg,
+              'kiss',
+              `💋 ${autorTag} deu um beijo em ${alvoTag}!`,
+              mentions
+            );
+          } else if (cmd1 === '/hug') {
+            await enviarGifInteracao(
+              sock,
+              chatId,
+              msg,
+              'hug',
+              `🤗 ${autorTag} deu um abraço em ${alvoTag}!`,
+              mentions
+            );
+          } else {
+            await enviarGifInteracao(
+              sock,
+              chatId,
+              msg,
+              'punch',
+              `👊 ${autorTag} deu um soco em ${alvoTag}!`,
+              mentions
+            );
+          }
+        } else if (cmd1 === '/kill') {
+          const alvo = extrairAlvo(msg, texto);
+          const autorTag = formatarTag(senderId);
+          const alvoTag = alvo ? formatarTag(alvo) : 'alguém';
+          const mentions = alvo ? [senderId, alvo] : [senderId];
+          const frase = `💀 ${autorTag} eliminou ${alvoTag} (apenas zoeira no grupo)!`;
+          await enviarSeguro(sock, chatId, { text: frase, mentions }, { quoted: msg });
+        } else if (cmd1 === '/forca') {
+          const palpite = removerAcentos(partes[1] || '').trim();
+          if (jogosForca.has(chatId) && palpite.length === 1 && /[A-Z]/.test(palpite)) {
+            const jogo = jogosForca.get(chatId);
+            if (!jogo.letrasTentadas.has(palpite)) {
+              jogo.letrasTentadas.add(palpite);
+              if (!jogo.palavra.includes(palpite)) {
+                jogo.vidas -= 1;
+              }
+            }
+            const venceu = jogo.palavra.split('').every((ch) => jogo.letrasTentadas.has(ch));
+            if (venceu) {
+              jogosForca.delete(chatId);
+              await enviarSeguro(
+                sock,
+                chatId,
+                { text: `🎉 Parabéns! Você acertou a palavra *${jogo.palavra}*!` },
+                { quoted: msg }
+              );
+            } else if (jogo.vidas <= 0) {
+              jogosForca.delete(chatId);
+              await enviarSeguro(
+                sock,
+                chatId,
+                { text: `💀 Fim de jogo! A palavra era *${jogo.palavra}*.` },
+                { quoted: msg }
+              );
+            } else {
+              await enviarSeguro(sock, chatId, { text: renderizarForca(jogo) }, { quoted: msg });
+            }
+          } else {
+            const sorteada = PALAVRAS_FORCA[Math.floor(Math.random() * PALAVRAS_FORCA.length)];
+            const novoJogo = {
+              palavra: removerAcentos(sorteada.palavra),
+              dica: sorteada.dica,
+              vidas: 6,
+              letrasTentadas: new Set(),
+            };
+            jogosForca.set(chatId, novoJogo);
+            await enviarSeguro(sock, chatId, { text: renderizarForca(novoJogo) }, { quoted: msg });
+          }
         } else if (cmd1 === '/audio') {
           const midia = await baixarMidia(msg);
           if (!midia || midia.tipo !== 'video') {
-            await sock.sendMessage(chatId, { text: MSG_AUDIO }, { quoted: msg });
+            await enviarSeguro(sock, chatId, { text: MSG_AUDIO }, { quoted: msg });
             continue;
           }
-          await sock.sendMessage(chatId, { text: '⏳ Extraindo áudio do vídeo...' }, { quoted: msg });
+          await enviarSeguro(sock, chatId, { text: '⏳ Extraindo áudio do vídeo...' }, { quoted: msg });
           const audioBuffer = await extrairAudio(midia.buffer);
-          await sock.sendMessage(
+          await enviarSeguro(
+            sock,
             chatId,
             { audio: audioBuffer, mimetype: 'audio/mpeg', ptt: false },
             { quoted: msg }
           );
         } else if (cmd1 === '/music') {
           if (cmd2 === 'call') {
-            await sock.sendMessage(
+            await enviarSeguro(
+              sock,
               chatId,
               {
                 text: [
@@ -772,14 +1086,15 @@ async function iniciarBot() {
               { quoted: msg }
             );
           } else {
-            await sock.sendMessage(chatId, { text: MSG_MUSIC }, { quoted: msg });
+            await enviarSeguro(sock, chatId, { text: MSG_MUSIC }, { quoted: msg });
           }
         } else if (cmd1 === '/play') {
           if (!resto) {
-            await sock.sendMessage(chatId, { text: MSG_PLAY_VAZIO }, { quoted: msg });
+            await enviarSeguro(sock, chatId, { text: MSG_PLAY_VAZIO }, { quoted: msg });
             continue;
           }
-          await sock.sendMessage(
+          await enviarSeguro(
+            sock,
             chatId,
             { text: `🔎 Procurando *"${resto}"* no YouTube...` },
             { quoted: msg }
@@ -787,14 +1102,16 @@ async function iniciarBot() {
           const busca = await ytSearch(resto);
           const video = busca?.videos?.[0];
           if (!video) {
-            await sock.sendMessage(
+            await enviarSeguro(
+              sock,
               chatId,
               { text: `😕 Não encontrei resultados para *"${resto}"*.` },
               { quoted: msg }
             );
             continue;
           }
-          await sock.sendMessage(
+          await enviarSeguro(
+            sock,
             chatId,
             {
               text: [
@@ -810,11 +1127,11 @@ async function iniciarBot() {
         } else if (cmd1 === '/create' && cmd2 === 'fig') {
           const midia = await baixarMidia(msg);
           if (!midia || midia.tipo === 'sticker') {
-            await sock.sendMessage(chatId, { text: MSG_CREATE_FIG }, { quoted: msg });
+            await enviarSeguro(sock, chatId, { text: MSG_CREATE_FIG }, { quoted: msg });
             continue;
           }
           const webpBuffer = await criarFigurinha(midia.buffer, { animada: midia.animada });
-          await sock.sendMessage(chatId, { sticker: webpBuffer }, { quoted: msg });
+          await enviarSeguro(sock, chatId, { sticker: webpBuffer }, { quoted: msg });
         } else if (cmd1 === '/create' && cmd2 === 'pack') {
           const nomePack =
             partes.slice(2).join(' ').trim() ||
@@ -826,16 +1143,17 @@ async function iniciarBot() {
             enviadas: 0,
             itens: [],
           });
-          await sock.sendMessage(chatId, { text: MSG_CREATE_PACK_QTD }, { quoted: msg });
+          await enviarSeguro(sock, chatId, { text: MSG_CREATE_PACK_QTD }, { quoted: msg });
         } else if (cmd1 === '/pack') {
           const nomePack = sanitizarNomeArquivo(partes[1]);
           if (!nomePack) {
-            await sock.sendMessage(chatId, { text: '🎭 Use `/pack <tema>`.' }, { quoted: msg });
+            await enviarSeguro(sock, chatId, { text: '🎭 Use `/pack <tema>`.' }, { quoted: msg });
             continue;
           }
           const pastaPack = path.join(PACKS_DIR, nomePack);
           if (!fs.existsSync(pastaPack)) {
-            await sock.sendMessage(
+            await enviarSeguro(
+              sock,
               chatId,
               { text: `❌ Pack *${nomePack}* não encontrado. Crie com \`/create pack\`.` },
               { quoted: msg }
@@ -847,7 +1165,8 @@ async function iniciarBot() {
             .filter((f) => f.endsWith('.webp'))
             .slice(0, 50);
           if (arquivos.length === 0) {
-            await sock.sendMessage(
+            await enviarSeguro(
+              sock,
               chatId,
               { text: `📦 O pack *${nomePack}* está vazio.` },
               { quoted: msg }
@@ -856,7 +1175,7 @@ async function iniciarBot() {
           }
           for (const arq of arquivos) {
             const buf = fs.readFileSync(path.join(pastaPack, arq));
-            await sock.sendMessage(chatId, { sticker: buf });
+            await enviarSeguro(sock, chatId, { sticker: buf });
           }
         } else if (cmd1 === '/packs') {
           const todos = fs.existsSync(PACKS_DIR)
@@ -865,13 +1184,15 @@ async function iniciarBot() {
                 .filter((d) => fs.statSync(path.join(PACKS_DIR, d)).isDirectory())
             : [];
           if (todos.length === 0) {
-            await sock.sendMessage(
+            await enviarSeguro(
+              sock,
               chatId,
               { text: '🔎 Nenhum pack criado ainda. Use `/create pack` para começar!' },
               { quoted: msg }
             );
           } else {
-            await sock.sendMessage(
+            await enviarSeguro(
+              sock,
               chatId,
               { text: `🔎 *Packs disponíveis:*\n${todos.map((p) => `• \`/pack ${p}\``).join('\n')}` },
               { quoted: msg }
@@ -881,7 +1202,8 @@ async function iniciarBot() {
       } catch (err) {
         console.error(`❌ Erro ao executar ${texto}:`, err?.message || err);
         try {
-          await sock.sendMessage(
+          await enviarSeguro(
+            sock,
             chatId,
             { text: '😕 Deu um erro ao executar esse comando. Tenta de novo!' },
             { quoted: msg }
