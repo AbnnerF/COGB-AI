@@ -221,13 +221,35 @@ function executarBinario(comando, args) {
   });
 }
 
+function resolverCaminhoYtdlp() {
+  const candidatos = [
+    path.join(process.cwd(), 'node_modules', 'yt-dlp-exec', 'bin', 'yt-dlp'),
+    path.join(process.cwd(), 'node_modules', 'yt-dlp-exec', 'bin', 'yt-dlp.exe'),
+  ];
+  for (const p of candidatos) {
+    if (fs.existsSync(p)) return p;
+  }
+  return null;
+}
+
 async function baixarAudioDoYoutube(videoUrl) {
   fs.mkdirSync(AUDIO_TMP_DIR, { recursive: true });
   const idBase = `${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
   const templateSaida = path.join(AUDIO_TMP_DIR, `${idBase}.%(ext)s`);
+  const binLocal = resolverCaminhoYtdlp();
 
   try {
-    if (ytdlpExec) {
+    if (ytdlpExec && typeof ytdlpExec.exec === 'function' && binLocal) {
+      await ytdlpExec.exec(videoUrl, {
+        format: 'bestaudio[ext=m4a]/bestaudio/best',
+        noPlaylist: true,
+        maxFilesize: '25M',
+        output: templateSaida,
+        noCheckCertificates: true,
+        noWarnings: true,
+        addHeader: ['referer:youtube.com', 'user-agent:googlebot'],
+      });
+    } else if (ytdlpExec && !binLocal) {
       await ytdlpExec(videoUrl, {
         format: 'bestaudio[ext=m4a]/bestaudio/best',
         noPlaylist: true,
@@ -238,7 +260,8 @@ async function baixarAudioDoYoutube(videoUrl) {
         addHeader: ['referer:youtube.com', 'user-agent:googlebot'],
       });
     } else {
-      await executarBinario('yt-dlp', [
+      const comando = binLocal || 'yt-dlp';
+      await executarBinario(comando, [
         '-f',
         'bestaudio[ext=m4a]/bestaudio/best',
         '--no-playlist',
@@ -762,7 +785,7 @@ function renderizarForca(jogo) {
     `❤️ *Vidas restantes:* ${jogo.vidas}`,
     `❌ *Letras erradas:* ${erradas.length ? erradas.join(', ') : 'nenhuma'}`,
     '',
-    'Envie uma letra ou digite `/forca <letra>` para jogar!',
+    'Envie uma letra ou digite `/forca <letra>` para jogar! (Ou `/cancel forca` para sair)',
   ].join('\n');
 }
 
@@ -812,8 +835,8 @@ async function iniciarBot() {
     console.log('⚠️ GIPHY_API_KEY não definida; usando GIFs de backup.');
   }
 
-  if (!ytdlpExec) {
-    console.log('⚠️ yt-dlp-exec não encontrado no require; tentando binário yt-dlp do sistema.');
+  if (!ytdlpExec && !resolverCaminhoYtdlp()) {
+    console.log('⚠️ yt-dlp-exec / yt-dlp não encontrado; adicione yt-dlp-exec no package.json e faça redeploy.');
   }
 
   const { state, saveCreds } = await useMultiFileAuthState(pastaAuthAtiva);
@@ -929,6 +952,21 @@ async function iniciarBot() {
             sock,
             chatId,
             { text: 'ℹ️ Você não tem nenhuma criação de pack ativa no momento.' },
+            { quoted: msg }
+          );
+        }
+        continue;
+      }
+
+      if (cmd1 === '/cancel' && cmd2 === 'forca') {
+        if (jogosForca.has(chatId)) {
+          jogosForca.delete(chatId);
+          await enviarSeguro(sock, chatId, { text: '❌ Jogo da forca cancelado.' }, { quoted: msg });
+        } else {
+          await enviarSeguro(
+            sock,
+            chatId,
+            { text: 'ℹ️ Não há nenhum jogo da forca ativo neste chat.' },
             { quoted: msg }
           );
         }
@@ -1272,7 +1310,7 @@ async function iniciarBot() {
               {
                 text: [
                   `😕 Não consegui baixar o áudio de *${video.title}* agora.`,
-                  '💡 Se o servidor estiver sem `yt-dlp` instalado, adicione `yt-dlp-exec` no `package.json` e faça o redeploy.',
+                  '💡 Adicione `yt-dlp-exec` no `package.json` e faça o redeploy para o servidor ter o binário `yt-dlp`.',
                 ].join('\n'),
               },
               { quoted: msg }
