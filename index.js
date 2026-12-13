@@ -15,18 +15,12 @@ const {
 } = require('@whiskeysockets/baileys');
 const { criarFigurinha, extrairAudio } = require('./sticker');
 
-// Prioriza /data2 (volume limpo) -> /data -> /tmp
-const DATA_ROOT = fs.existsSync('/data2')
-  ? '/data2'
-  : fs.existsSync('/data')
-  ? '/data'
-  : '/tmp';
-
+// Usa /tmp por padrão para evitar ENOSPC nos volumes persistentes cheios
 const AUTH_DIR = process.env.AUTH_DIR
   ? path.resolve(process.env.AUTH_DIR)
-  : path.join(DATA_ROOT, 'cogb-ai-auth-v2');
+  : '/tmp/cogb-ai-auth-v2';
 
-const PACKS_DIR = path.join(DATA_ROOT, 'chaim-packs');
+const PACKS_DIR = '/tmp/chaim-packs';
 const BOT_NUMBER = String(process.env.BOT_NUMBER || '').replace(/\D/g, '');
 
 const sessoesPack = new Map();
@@ -492,16 +486,27 @@ async function usuarioEhAdmin(sock, chatId, senderId) {
 }
 
 async function iniciarBot() {
-  fs.mkdirSync(AUTH_DIR, { recursive: true });
-  fs.mkdirSync(PACKS_DIR, { recursive: true });
-  limparArquivosTmpESessaoAntiga(AUTH_DIR);
+  let pastaAuthAtiva = AUTH_DIR;
+  try {
+    fs.mkdirSync(pastaAuthAtiva, { recursive: true });
+  } catch (err) {
+    console.error('⚠️ Falha ao criar AUTH_DIR, usando /tmp:', err?.message || err);
+    pastaAuthAtiva = '/tmp/cogb-ai-auth-fallback';
+    fs.mkdirSync(pastaAuthAtiva, { recursive: true });
+  }
 
-  console.log('📁 Pasta de autenticação ativa:', AUTH_DIR);
+  try {
+    fs.mkdirSync(PACKS_DIR, { recursive: true });
+  } catch (_) {}
+
+  limparArquivosTmpESessaoAntiga(pastaAuthAtiva);
+
+  console.log('📁 Pasta de autenticação ativa:', pastaAuthAtiva);
   if (BOT_NUMBER) {
     console.log('📱 Número configurado para pareamento:', BOT_NUMBER);
   }
 
-  const { state, saveCreds } = await useMultiFileAuthState(AUTH_DIR);
+  const { state, saveCreds } = await useMultiFileAuthState(pastaAuthAtiva);
 
   let version;
   try {
@@ -568,7 +573,7 @@ async function iniciarBot() {
 
       if (sessaoInvalida) {
         console.log('🧹 Limpando sessão expirada/inválida para gerar pareamento limpo...');
-        resetarPastaAuth(AUTH_DIR);
+        resetarPastaAuth(pastaAuthAtiva);
       }
 
       if (!bloqueado) {
