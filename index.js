@@ -2,6 +2,7 @@ require('dotenv').config();
 
 const fs = require('fs');
 const path = require('path');
+const { execFile } = require('child_process');
 const pino = require('pino');
 const qrcode = require('qrcode-terminal');
 const ytSearch = require('yt-search');
@@ -15,18 +16,27 @@ const {
 } = require('@whiskeysockets/baileys');
 const { criarFigurinha, extrairAudio } = require('./sticker');
 
+let ytdlpExec = null;
+try {
+  ytdlpExec = require('yt-dlp-exec');
+} catch (_) {}
+
 // Usa /tmp por padrão para evitar ENOSPC nos volumes persistentes cheios
 const AUTH_DIR = process.env.AUTH_DIR
   ? path.resolve(process.env.AUTH_DIR)
   : '/tmp/cogb-ai-auth-v3';
 
 const PACKS_DIR = '/tmp/chaim-packs';
+const AUDIO_TMP_DIR = '/tmp/chaim-audio';
 
 // Força modo QR Code ignorando qualquer sobra de BOT_NUMBER no ambiente
 const BOT_NUMBER = '';
 
 // Pausa mínima de 1 segundo entre envios para evitar "Aguardando mensagem..."
 const DELAY_ENVIO_MS = 1100;
+
+// Limite de duração (8 min) para não estourar RAM/CPU em vídeos longos
+const MAX_DURACAO_PLAY_SEG = 8 * 60;
 
 const GIPHY_API_KEY = String(process.env.GIPHY_API_KEY || '').trim();
 
@@ -54,6 +64,7 @@ const GIFS_BACKUP = {
 const sessoesPack = new Map();
 const jogosForca = new Map();
 const filaEnvioPorChat = new Map();
+let filaDownloadPlay = Promise.resolve();
 
 const PALAVRAS_FORCA = [
   { palavra: 'JAVASCRIPT', dica: 'Linguagem muito usada em bots e web' },
@@ -89,6 +100,33 @@ function enviarSeguro(sock, chatId, conteudo, opcoes = {}) {
   const limpa = tarefa.catch(() => {});
   filaEnvioPorChat.set(chatId, limpa);
   return tarefa;
+}
+
+// Garante no máximo 1 download de áudio por vez no servidor para não estourar RAM
+function enfileirarDownloadPlay(fn) {
+  const execucao = filaDownloadPlay.catch(() => {}).then(fn);
+  filaDownloadPlay = execucao.catch(() => {});
+  return execucao;
+}
+
+function duracaoParaSegundos(video) {
+  if (typeof video?.seconds === 'number' && !Number.isNaN(video.seconds)) {
+    return video.seconds;
+  }
+  const ts = String(video?.timestamp || '').trim();
+  if (!ts) return 0;
+  const partes = ts.split(':').map((n) => parseInt(n, 10));
+  if (partes.some((n) => Number.isNaN(n))) return 0;
+  return partes.reduce((acc, val) => acc * 60 + val, 0);
+}
+
+function detectarMimeAudio(nomeArquivo) {
+  const ext = path.extname(nomeArquivo || '').toLowerCase();
+  if (ext === '.mp3') return 'audio/mpeg';
+  if (ext === '.m4a' || ext === '.mp4' || ext === '.aac') return 'audio/mp4';
+  if (ext === '.ogg' || ext === '.opus') return 'audio/ogg; codecs=opus';
+  if (ext === '.webm') return 'audio/webm';
+  return 'audio/mpeg';
 }
 
 function sortearBackup(tipo) {
@@ -164,6 +202,85 @@ async function enviarGifInteracao(sock, chatId, msg, tipo, frase, mentions) {
   }
 
   await enviarSeguro(sock, chatId, { text: frase, mentions }, { quoted: msg });
+}
+
+function executarBinario(comando, args) {
+  return new Promise((resolve, reject) => {
+    execFile(
+      comando,
+      args,
+      { maxBuffer: 1024 * 1024 * 10, timeout: 60000 },
+      (err, stdout, stderr) => {
+        if (err) {
+          err.stderr = stderr;
+          return reject(err);
+        }
+        resolve(stdout);
+      }
+    );
+  });
+}
+
+async function baixarAudioDoYoutube(videoUrl) {
+  fs.mkdirSync(AUDIO_TMP_DIR, { recursive: true });
+  const idBase = `${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+  const templateSaida = path.join(AUDIO_TMP_DIR, `${idBase}.%(ext)s`);
+
+  try {
+    if (ytdlpExec) {
+      await ytdlpExec(videoUrl, {
+        format: 'bestaudio[ext=m4a]/bestaudio/best',
+        noPlaylist: true,
+        maxFilesize: '25M',
+        output: templateSaida,
+        noCheckCertificates: true,
+        noWarnings: true,
+        addHeader: ['referer:youtube.com', 'user-agent:googlebot'],
+      });
+    } else {
+      await executarBinario('yt-dlp', [
+        '-f',
+        'bestaudio[ext=m4a]/bestaudio/best',
+        '--no-playlist',
+        '--max-filesize',
+        '25M',
+        '--no-check-certificates',
+        '--no-warnings',
+        '--add-header',
+        'referer:youtube.com',
+        '--add-header',
+        'user-agent:googlebot',
+        '-o',
+        templateSaida,
+        videoUrl,
+      ]);
+    }
+
+    const arquivosGerados = fs
+      .readdirSync(AUDIO_TMP_DIR)
+      .filter((f) => f.startsWith(`${idBase}.`) && !f.endsWith('.part') && !f.endsWith('.ytdl'));
+
+    if (!arquivosGerados.length) {
+      throw new Error('Arquivo de áudio não foi gerado pelo extrator.');
+    }
+
+    const nomeArquivo = arquivosGerados[0];
+    const caminhoFinal = path.join(AUDIO_TMP_DIR, nomeArquivo);
+    const buffer = fs.readFileSync(caminhoFinal);
+    const mimetype = detectarMimeAudio(nomeArquivo);
+    const ext = path.extname(nomeArquivo) || '.m4a';
+
+    return { buffer, mimetype, ext };
+  } finally {
+    try {
+      const sobras = fs.readdirSync(AUDIO_TMP_DIR).filter((f) => f.startsWith(`${idBase}.`));
+      for (const f of sobras) {
+        try {
+          fs.unlinkSync(path.join(AUDIO_TMP_DIR, f));
+        } catch (_) {}
+      }
+    } catch (_) {}
+  }
 }
 
 function limparArquivosTmpESessaoAntiga(dir) {
@@ -355,7 +472,7 @@ const TEXTO_MENU = `╭━━━━━━━━━━━━━━━━━━━
 ━━━━━━━━━━━━━━━━━━━━━━━━━━
 
 🎶 \`/play <música>\`
-└ Procure músicas.
+└ Baixe e envie o áudio da música.
 
 🎧 \`/audio\`
 └ Extraia áudio de vídeos ou links compatíveis.
@@ -597,7 +714,7 @@ Digite o comando acompanhado do nome da música:
 
 \`/play nome da música\`
 
-🔎 Vou procurar a música solicitada e tentar disponibilizá-la para você!
+🔎 Vou procurar a música solicitada e enviar o áudio completo para você ouvir ou baixar!
 
 1. 🎧 Boa diversão!`;
 
@@ -679,6 +796,7 @@ async function iniciarBot() {
 
   try {
     fs.mkdirSync(PACKS_DIR, { recursive: true });
+    fs.mkdirSync(AUDIO_TMP_DIR, { recursive: true });
   } catch (_) {}
 
   limparArquivosTmpESessaoAntiga(pastaAuthAtiva);
@@ -692,6 +810,10 @@ async function iniciarBot() {
 
   if (!GIPHY_API_KEY) {
     console.log('⚠️ GIPHY_API_KEY não definida; usando GIFs de backup.');
+  }
+
+  if (!ytdlpExec) {
+    console.log('⚠️ yt-dlp-exec não encontrado no require; tentando binário yt-dlp do sistema.');
   }
 
   const { state, saveCreds } = await useMultiFileAuthState(pastaAuthAtiva);
@@ -1080,7 +1202,7 @@ async function iniciarBot() {
                   '',
                   '1️⃣ Entre ou inicie a chamada de voz no grupo.',
                   '2️⃣ Envie ou responda um vídeo com `/audio` para gerar o áudio.',
-                  '3️⃣ Use `/play <nome da música>` para pesquisar faixas.',
+                  '3️⃣ Use `/play <nome da música>` para baixar e enviar a faixa.',
                 ].join('\n'),
               },
               { quoted: msg }
@@ -1096,7 +1218,7 @@ async function iniciarBot() {
           await enviarSeguro(
             sock,
             chatId,
-            { text: `🔎 Procurando *"${resto}"* no YouTube...` },
+            { text: `🔎 Procurando e baixando *"${resto}"*...` },
             { quoted: msg }
           );
           const busca = await ytSearch(resto);
@@ -1110,20 +1232,52 @@ async function iniciarBot() {
             );
             continue;
           }
-          await enviarSeguro(
-            sock,
-            chatId,
-            {
-              text: [
-                '🎵 *MÚSICA ENCONTRADA!*',
-                '',
-                `📌 *Título:* ${video.title}`,
-                `⏱️ *Duração:* ${video.timestamp}`,
-                `🔗 *Link:* ${video.url}`,
-              ].join('\n'),
-            },
-            { quoted: msg }
-          );
+
+          const duracaoSeg = duracaoParaSegundos(video);
+          if (duracaoSeg > MAX_DURACAO_PLAY_SEG) {
+            await enviarSeguro(
+              sock,
+              chatId,
+              {
+                text: `⏳ O vídeo *${video.title}* tem *${video.timestamp}* e passa do limite de *8 minutos* para não sobrecarregar o servidor. Tente uma faixa mais curta!`,
+              },
+              { quoted: msg }
+            );
+            continue;
+          }
+
+          try {
+            const { buffer: audioBuffer, mimetype, ext } = await enfileirarDownloadPlay(() =>
+              baixarAudioDoYoutube(video.url)
+            );
+            await enviarSeguro(
+              sock,
+              chatId,
+              {
+                audio: audioBuffer,
+                mimetype,
+                ptt: false,
+                fileName: `${video.title}${ext}`,
+              },
+              { quoted: msg }
+            );
+          } catch (errPlay) {
+            console.error(
+              '❌ Erro ao baixar áudio no /play:',
+              errPlay?.stderr || errPlay?.message || errPlay
+            );
+            await enviarSeguro(
+              sock,
+              chatId,
+              {
+                text: [
+                  `😕 Não consegui baixar o áudio de *${video.title}* agora.`,
+                  '💡 Se o servidor estiver sem `yt-dlp` instalado, adicione `yt-dlp-exec` no `package.json` e faça o redeploy.',
+                ].join('\n'),
+              },
+              { quoted: msg }
+            );
+          }
         } else if (cmd1 === '/create' && cmd2 === 'fig') {
           const midia = await baixarMidia(msg);
           if (!midia || midia.tipo === 'sticker') {
