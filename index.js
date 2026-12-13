@@ -15,10 +15,9 @@ const {
 } = require('@whiskeysockets/baileys');
 const { criarFigurinha, extrairAudio } = require('./sticker');
 
-// Usa /tmp por padrão para evitar ENOSPC nos volumes persistentes cheios
 const AUTH_DIR = process.env.AUTH_DIR
   ? path.resolve(process.env.AUTH_DIR)
-  : '/tmp/cogb-ai-auth-v2';
+  : '/tmp/cogb-ai-auth-v3';
 
 const PACKS_DIR = '/tmp/chaim-packs';
 const BOT_NUMBER = String(process.env.BOT_NUMBER || '').replace(/\D/g, '');
@@ -411,20 +410,21 @@ Vamos transformar sua imagem ou vídeo em uma figurinha!
 🤖 E pronto! Sua figurinha estará preparada para ser compartilhada!
 💙 Divirta-se!`;
 
-const MSG_CREATE_PACK = `━━━━━━━━━━━━━━━━━━━━
-📦 COMANDO /create pack
-━━━━━━━━━━━━━━━━━━━━
-🎨 CRIADOR DE PACOTES!
-Crie seu próprio pacote de figurinhas personalizado!
-📌 Como funciona:
-1. Digite /create pack.
-2. Escolha a quantidade de figurinhas.
-3. Envie as imagens uma por uma.
-4. Aguarde o processamento do pacote!
-📦 Você poderá criar um pacote com até 50 figurinhas!
-💡 Utilize as legendas para personalizar os nomes das figurinhas, quando disponível.
-❌ Digite /cancel pack para cancelar a criação.
-🤖 Seu próprio pacote, do seu jeito!`;
+const MSG_CREATE_PACK_QTD = `🎨 *CRIADOR DE FIGURINHAS*
+
+🤖 Crie seu próprio pacote de figurinhas personalizadas com o CHAIM-BOT!
+
+📦 Quantas figurinhas deseja adicionar ao pacote?
+
+🔢 Escolha um número de *1 a 50*.`;
+
+const MSG_CREATE_PACK_IMAGENS = `📸 *ENVIE SUAS IMAGENS!*
+
+Agora envie suas imagens, uma por vez, até completar a quantidade escolhida!
+
+🤖 Vou transformar cada uma em figurinha!
+
+❌ \`/cancel pack\` para cancelar.`;
 
 const MSG_PLAY_VAZIO = `━━━━━━━━━━━━━━━━━━━━
 🎵 *COMANDO /play*
@@ -460,7 +460,7 @@ function normalizarComando(textoRaw) {
   return limpo;
 }
 
-function sanitizarNomePack(nome) {
+function sanitizarNomeArquivo(nome) {
   return String(nome || '')
     .toLowerCase()
     .replace(/[^a-z0-9_-]/g, '')
@@ -517,7 +517,7 @@ async function iniciarBot() {
   const sock = makeWASocket({
     auth: state,
     ...(version ? { version } : {}),
-    browser: Browsers.ubuntu('Chrome'),
+    browser: Browsers.macOS('Desktop'),
     logger: pino({ level: 'silent' }),
     printQRInTerminal: false,
     markOnlineOnConnect: true,
@@ -628,7 +628,7 @@ async function iniciarBot() {
             await sock.sendMessage(
               chatId,
               {
-                text: '⚠️ Digite um número válido entre *1* e *50* para a quantidade de figurinhas (ou `/cancel pack`).',
+                text: '⚠️ Digite um número válido entre *1* e *50* (ou `/cancel pack`).',
               },
               { quoted: msg }
             );
@@ -638,13 +638,7 @@ async function iniciarBot() {
           sessao.etapa = 'enviando';
           sessoesPack.set(chaveSessao, sessao);
 
-          await sock.sendMessage(
-            chatId,
-            {
-              text: `📦 Perfeito! Pack *${sessao.nomePack}* configurado para *${qtd}* figurinha(s).\nAgora envie as imagens uma por uma (pode colocar legenda como nome da figurinha!).`,
-            },
-            { quoted: msg }
-          );
+          await sock.sendMessage(chatId, { text: MSG_CREATE_PACK_IMAGENS }, { quoted: msg });
           continue;
         }
 
@@ -667,30 +661,45 @@ async function iniciarBot() {
                 ? midia.buffer
                 : await criarFigurinha(midia.buffer, { animada: false });
 
-            const nomeLegenda =
-              sanitizarNomePack(textoOriginal) || `fig_${sessao.enviadas + 1}`;
-            const pastaPack = path.join(PACKS_DIR, sessao.nomePack);
-            fs.mkdirSync(pastaPack, { recursive: true });
-            const arquivoFig = path.join(pastaPack, `${Date.now()}_${nomeLegenda}.webp`);
-            fs.writeFileSync(arquivoFig, webpBuffer);
+            const rotuloLimpo =
+              textoOriginal.replace(/^\/create\s+pack\b.*$/i, '').trim() ||
+              `Figurinha ${sessao.enviadas + 1}`;
 
+            sessao.itens.push({
+              buffer: webpBuffer,
+              nome: rotuloLimpo,
+            });
             sessao.enviadas += 1;
 
             if (sessao.enviadas >= sessao.quantidadeTotal) {
               sessoesPack.delete(chaveSessao);
-              await sock.sendMessage(
-                chatId,
-                {
-                  text: `✅ Pacote *${sessao.nomePack}* concluído com *${sessao.enviadas}* figurinha(s)!\nUse \`/pack ${sessao.nomePack}\` para receber.`,
-                },
-                { quoted: msg }
-              );
+              await sock.sendMessage(chatId, { text: 'Carregando pacote...' }, { quoted: msg });
+
+              const nomeSlug =
+                sanitizarNomeArquivo(sessao.nomePack) ||
+                `pack_${senderId.replace(/\D/g, '').slice(-4) || 'user'}`;
+              const pastaPack = path.join(PACKS_DIR, nomeSlug);
+              fs.mkdirSync(pastaPack, { recursive: true });
+
+              for (let i = 0; i < sessao.itens.length; i++) {
+                const item = sessao.itens[i];
+                const slugItem = sanitizarNomeArquivo(item.nome) || `fig_${i + 1}`;
+                const arquivoFig = path.join(pastaPack, `${Date.now()}_${i + 1}_${slugItem}.webp`);
+                fs.writeFileSync(arquivoFig, item.buffer);
+
+                await sock.sendMessage(chatId, { sticker: item.buffer });
+                await sock.sendMessage(chatId, { text: `🏷️ *${item.nome}*` });
+              }
+
+              await sock.sendMessage(chatId, {
+                text: `✅ Pacote *${sessao.nomePack}* enviado com *${sessao.itens.length}* figurinha(s)!`,
+              });
             } else {
               sessoesPack.set(chaveSessao, sessao);
               await sock.sendMessage(
                 chatId,
                 {
-                  text: `✅ Figurinha *${sessao.enviadas}/${sessao.quantidadeTotal}* salva no pack *${sessao.nomePack}*! Envie a próxima imagem.`,
+                  text: `✅ Figurinha *${sessao.enviadas}/${sessao.quantidadeTotal}* recebida! Envie a próxima imagem.`,
                 },
                 { quoted: msg }
               );
@@ -798,23 +807,18 @@ async function iniciarBot() {
           await sock.sendMessage(chatId, { sticker: webpBuffer }, { quoted: msg });
         } else if (cmd1 === '/create' && cmd2 === 'pack') {
           const nomePack =
-            sanitizarNomePack(partes[2]) ||
+            partes.slice(2).join(' ').trim() ||
             `pack_${senderId.replace(/\D/g, '').slice(-4) || 'user'}`;
           sessoesPack.set(chaveSessao, {
             nomePack,
             etapa: 'quantidade',
             quantidadeTotal: 0,
             enviadas: 0,
+            itens: [],
           });
-          await sock.sendMessage(
-            chatId,
-            {
-              text: `${MSG_CREATE_PACK}\n\n📦 Pacote selecionado: *${nomePack}*\nDigite agora a *quantidade* de figurinhas (de *1* a *50*):`,
-            },
-            { quoted: msg }
-          );
+          await sock.sendMessage(chatId, { text: MSG_CREATE_PACK_QTD }, { quoted: msg });
         } else if (cmd1 === '/pack') {
-          const nomePack = sanitizarNomePack(partes[1]);
+          const nomePack = sanitizarNomeArquivo(partes[1]);
           if (!nomePack) {
             await sock.sendMessage(chatId, { text: '🎭 Use `/pack <tema>`.' }, { quoted: msg });
             continue;
