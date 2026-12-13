@@ -79,4 +79,45 @@ async function criarFigurinha(buffer, opcoes = {}) {
   }
 }
 
-module.exports = { criarFigurinha };
+async function extrairAudio(videoBuffer) {
+  if (!videoBuffer || !Buffer.isBuffer(videoBuffer) || videoBuffer.length === 0) {
+    throw new Error('Buffer de vídeo vazio ou inválido');
+  }
+
+  const tmpDir = os.tmpdir();
+  const id = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+  const entradaPath = path.join(tmpDir, `vid-in-${id}.mp4`);
+  const saidaPath = path.join(tmpDir, `aud-out-${id}.mp3`);
+
+  try {
+    await fs.promises.writeFile(entradaPath, videoBuffer);
+
+    const args = [
+      '-y',
+      '-i',
+      entradaPath,
+      '-vn',
+      '-acodec',
+      'libmp3lame',
+      '-ab',
+      '128k',
+      '-ar',
+      '44100',
+      saidaPath,
+    ];
+
+    await execFileAsync('ffmpeg', args, { timeout: 30000 });
+    return await fs.promises.readFile(saidaPath);
+  } catch (err) {
+    console.error('❌ [ERRO EXTRAIR AUDIO]:', err?.stack || err);
+    throw err;
+  } finally {
+    for (const arquivo of [entradaPath, saidaPath]) {
+      try {
+        await fs.promises.unlink(arquivo);
+      } catch (_) {}
+    }
+  }
+}
+
+module.exports = { criarFigurinha, extrairAudio };
