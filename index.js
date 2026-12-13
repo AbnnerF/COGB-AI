@@ -15,6 +15,7 @@ const {
 } = require('@whiskeysockets/baileys');
 const { criarFigurinha, extrairAudio } = require('./sticker');
 
+// Usa /tmp por padrão para evitar ENOSPC nos volumes persistentes cheios
 const AUTH_DIR = process.env.AUTH_DIR
   ? path.resolve(process.env.AUTH_DIR)
   : '/tmp/cogb-ai-auth-v3';
@@ -504,6 +505,8 @@ async function iniciarBot() {
   console.log('📁 Pasta de autenticação ativa:', pastaAuthAtiva);
   if (BOT_NUMBER) {
     console.log('📱 Número configurado para pareamento:', BOT_NUMBER);
+  } else {
+    console.log('📷 Modo QR Code ativado (BOT_NUMBER vazio/removido).');
   }
 
   const { state, saveCreds } = await useMultiFileAuthState(pastaAuthAtiva);
@@ -559,6 +562,11 @@ async function iniciarBot() {
     }
 
     if (qr && !BOT_NUMBER) {
+      console.log('====================================');
+      console.log('🔗 LINK DO QR CODE (abra no navegador):');
+      console.log(`https://api.qrserver.com/v1/create-qr-code/?size=300x300&data=${encodeURIComponent(qr)}`);
+      console.log('====================================');
+      console.log('QR_TEXT:', qr);
       qrcode.generate(qr, { small: true });
     }
 
