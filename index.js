@@ -15,15 +15,20 @@ const {
 } = require('@whiskeysockets/baileys');
 const { criarFigurinha, extrairAudio } = require('./sticker');
 
-const DATA_ROOT = fs.existsSync('/data') ? '/data' : '/tmp';
+// Prioriza /data2 (volume limpo) -> /data -> /tmp
+const DATA_ROOT = fs.existsSync('/data2')
+  ? '/data2'
+  : fs.existsSync('/data')
+  ? '/data'
+  : '/tmp';
+
 const AUTH_DIR = process.env.AUTH_DIR
   ? path.resolve(process.env.AUTH_DIR)
-  : path.join(DATA_ROOT, 'cogb-ai-auth');
+  : path.join(DATA_ROOT, 'cogb-ai-auth-v2');
 
 const PACKS_DIR = path.join(DATA_ROOT, 'chaim-packs');
-const BOT_NUMBER = process.env.BOT_NUMBER || '';
+const BOT_NUMBER = String(process.env.BOT_NUMBER || '').replace(/\D/g, '');
 
-// Sessões ativas de criação de pack por chave `${chatId}:${senderId}`
 const sessoesPack = new Map();
 
 process.on('unhandledRejection', (reason) => {
@@ -50,10 +55,11 @@ function limparArquivosTmpESessaoAntiga(dir) {
       } catch (_) {}
     }
 
-    const chaves = arquivos.filter((nome) =>
-      nome.startsWith('pre-key-') ||
-      nome.startsWith('session-') ||
-      nome.startsWith('sender-key-')
+    const chaves = arquivos.filter(
+      (nome) =>
+        nome.startsWith('pre-key-') ||
+        nome.startsWith('session-') ||
+        nome.startsWith('sender-key-')
     );
 
     if (chaves.length > 200) {
@@ -76,6 +82,17 @@ function limparArquivosTmpESessaoAntiga(dir) {
       }
     }
   } catch (_) {}
+}
+
+function resetarPastaAuth(dir) {
+  try {
+    if (fs.existsSync(dir)) {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+    fs.mkdirSync(dir, { recursive: true });
+  } catch (err) {
+    console.error('⚠️ Erro ao limpar sessão inválida:', err?.message || err);
+  }
 }
 
 async function streamToBuffer(stream) {
@@ -458,14 +475,17 @@ function sanitizarNomePack(nome) {
 
 async function usuarioEhAdmin(sock, chatId, senderId) {
   if (!chatId || !chatId.endsWith('@g.us')) {
-    return true; // Em conversa privada, permite o usuário testar
+    return true;
   }
   try {
     const metadata = await sock.groupMetadata(chatId);
     const participante = (metadata.participants || []).find(
       (p) => p.id === senderId || p.lid === senderId
     );
-    return Boolean(participante && (participante.admin === 'admin' || participante.admin === 'superadmin'));
+    return Boolean(
+      participante &&
+        (participante.admin === 'admin' || participante.admin === 'superadmin')
+    );
   } catch (_) {
     return false;
   }
@@ -477,6 +497,9 @@ async function iniciarBot() {
   limparArquivosTmpESessaoAntiga(AUTH_DIR);
 
   console.log('📁 Pasta de autenticação ativa:', AUTH_DIR);
+  if (BOT_NUMBER) {
+    console.log('📱 Número configurado para pareamento:', BOT_NUMBER);
+  }
 
   const { state, saveCreds } = await useMultiFileAuthState(AUTH_DIR);
 
@@ -505,19 +528,29 @@ async function iniciarBot() {
   });
 
   let solicitouCodigo = false;
+  let socketAtivo = true;
 
   sock.ev.on('connection.update', async ({ connection, lastDisconnect, qr }) => {
-    if (connection === 'connecting' && !state.creds.registered && BOT_NUMBER && !solicitouCodigo) {
+    if (!socketAtivo) return;
+
+    if (
+      (connection === 'connecting' || Boolean(qr)) &&
+      !state.creds.registered &&
+      BOT_NUMBER &&
+      !solicitouCodigo
+    ) {
       solicitouCodigo = true;
       setTimeout(async () => {
+        if (!socketAtivo || state.creds.registered) return;
         try {
-          const numero = String(BOT_NUMBER).replace(/\D/g, '');
-          const codigo = await sock.requestPairingCode(numero);
+          const codigo = await sock.requestPairingCode(BOT_NUMBER);
+          console.log('====================================');
           console.log('CODIGO DE PAREAMENTO:', codigo);
+          console.log('====================================');
         } catch (err) {
           console.error('Erro ao pedir código de pareamento:', err?.message || err);
         }
-      }, 2000);
+      }, 3000);
     }
 
     if (qr && !BOT_NUMBER) {
@@ -525,14 +558,19 @@ async function iniciarBot() {
     }
 
     if (connection === 'close') {
+      socketAtivo = false;
       const code = lastDisconnect?.error?.output?.statusCode;
       const msgErro = lastDisconnect?.error?.message || '';
-      const bloqueado =
-        /violated/i.test(msgErro) ||
-        code === 401 ||
-        code === 403 ||
-        code === DisconnectReason.loggedOut;
+      const bloqueado = /violated/i.test(msgErro) || code === 403;
+      const sessaoInvalida = code === 401 || code === DisconnectReason.loggedOut;
+
       console.log('Conexão fechada:', code || msgErro);
+
+      if (sessaoInvalida) {
+        console.log('🧹 Limpando sessão expirada/inválida para gerar pareamento limpo...');
+        resetarPastaAuth(AUTH_DIR);
+      }
+
       if (!bloqueado) {
         setTimeout(() => iniciarBot().catch(console.error), 5000);
       }
@@ -562,18 +600,20 @@ async function iniciarBot() {
       const cmd2 = (partes[1] || '').toLowerCase();
       const resto = partes.slice(1).join(' ').trim();
 
-      // Cancelar criação de pack a qualquer momento
       if (cmd1 === '/cancel' && cmd2 === 'pack') {
         if (sessoesPack.has(chaveSessao)) {
           sessoesPack.delete(chaveSessao);
           await sock.sendMessage(chatId, { text: '❌ Criação de pack cancelada.' }, { quoted: msg });
         } else {
-          await sock.sendMessage(chatId, { text: 'ℹ️ Você não tem nenhuma criação de pack ativa no momento.' }, { quoted: msg });
+          await sock.sendMessage(
+            chatId,
+            { text: 'ℹ️ Você não tem nenhuma criação de pack ativa no momento.' },
+            { quoted: msg }
+          );
         }
         continue;
       }
 
-      // Se o usuário já iniciou /create pack, trata a escolha de quantidade e o envio das imagens
       if (sessoesPack.has(chaveSessao) && !texto.startsWith('/')) {
         const sessao = sessoesPack.get(chaveSessao);
 
@@ -582,7 +622,9 @@ async function iniciarBot() {
           if (!qtd || qtd < 1 || qtd > 50) {
             await sock.sendMessage(
               chatId,
-              { text: '⚠️ Digite um número válido entre *1* e *50* para a quantidade de figurinhas (ou `/cancel pack`).' },
+              {
+                text: '⚠️ Digite um número válido entre *1* e *50* para a quantidade de figurinhas (ou `/cancel pack`).',
+              },
               { quoted: msg }
             );
             continue;
@@ -606,7 +648,9 @@ async function iniciarBot() {
           if (!midia || midia.tipo === 'video') {
             await sock.sendMessage(
               chatId,
-              { text: '🖼️ Envie uma *imagem* (ou figurinha) por vez, ou digite `/cancel pack` para cancelar.' },
+              {
+                text: '🖼️ Envie uma *imagem* (ou figurinha) por vez, ou digite `/cancel pack` para cancelar.',
+              },
               { quoted: msg }
             );
             continue;
@@ -618,7 +662,8 @@ async function iniciarBot() {
                 ? midia.buffer
                 : await criarFigurinha(midia.buffer, { animada: false });
 
-            const nomeLegenda = sanitizarNomePack(textoOriginal) || `fig_${sessao.enviadas + 1}`;
+            const nomeLegenda =
+              sanitizarNomePack(textoOriginal) || `fig_${sessao.enviadas + 1}`;
             const pastaPack = path.join(PACKS_DIR, sessao.nomePack);
             fs.mkdirSync(pastaPack, { recursive: true });
             const arquivoFig = path.join(pastaPack, `${Date.now()}_${nomeLegenda}.webp`);
@@ -647,7 +692,11 @@ async function iniciarBot() {
             }
           } catch (err) {
             console.error('❌ Erro ao adicionar figurinha no pack:', err?.message || err);
-            await sock.sendMessage(chatId, { text: '😕 Não consegui processar essa imagem. Tenta enviar outra!' }, { quoted: msg });
+            await sock.sendMessage(
+              chatId,
+              { text: '😕 Não consegui processar essa imagem. Tenta enviar outra!' },
+              { quoted: msg }
+            );
           }
           continue;
         }
@@ -658,29 +707,19 @@ async function iniciarBot() {
       console.log(`📩 Comando "${texto}" recebido de ${chatId}`);
 
       try {
-        // MENU
         if (cmd1 === '/menu' || cmd1 === '/help' || cmd1 === '/ajuda') {
           await sock.sendMessage(chatId, { text: TEXTO_MENU }, { quoted: msg });
-        }
-
-        // /ligado (apenas admin em grupo)
-        else if (cmd1 === '/ligado') {
+        } else if (cmd1 === '/ligado') {
           const ehAdmin = await usuarioEhAdmin(sock, chatId, senderId);
           if (!ehAdmin) {
             await sock.sendMessage(chatId, { text: MSG_LIGADO_MEMBRO }, { quoted: msg });
           } else {
             await sock.sendMessage(chatId, { text: MSG_LIGADO_ADMIN }, { quoted: msg });
           }
-        }
-
-        // DADO
-        else if (cmd1 === '/dado') {
+        } else if (cmd1 === '/dado') {
           const n = Math.floor(Math.random() * 6) + 1;
           await sock.sendMessage(chatId, { text: `🎲 Deu *${n}*!` }, { quoted: msg });
-        }
-
-        // /audio (extrai áudio de vídeo enviado ou respondido)
-        else if (cmd1 === '/audio') {
+        } else if (cmd1 === '/audio') {
           const midia = await baixarMidia(msg);
           if (!midia || midia.tipo !== 'video') {
             await sock.sendMessage(chatId, { text: MSG_AUDIO }, { quoted: msg });
@@ -693,10 +732,7 @@ async function iniciarBot() {
             { audio: audioBuffer, mimetype: 'audio/mpeg', ptt: false },
             { quoted: msg }
           );
-        }
-
-        // /music e /music call
-        else if (cmd1 === '/music') {
+        } else if (cmd1 === '/music') {
           if (cmd2 === 'call') {
             await sock.sendMessage(
               chatId,
@@ -714,19 +750,24 @@ async function iniciarBot() {
           } else {
             await sock.sendMessage(chatId, { text: MSG_MUSIC }, { quoted: msg });
           }
-        }
-
-        // /play <nome da música> (busca música no YouTube)
-        else if (cmd1 === '/play') {
+        } else if (cmd1 === '/play') {
           if (!resto) {
             await sock.sendMessage(chatId, { text: MSG_PLAY_VAZIO }, { quoted: msg });
             continue;
           }
-          await sock.sendMessage(chatId, { text: `🔎 Procurando *"${resto}"* no YouTube...` }, { quoted: msg });
+          await sock.sendMessage(
+            chatId,
+            { text: `🔎 Procurando *"${resto}"* no YouTube...` },
+            { quoted: msg }
+          );
           const busca = await ytSearch(resto);
           const video = busca?.videos?.[0];
           if (!video) {
-            await sock.sendMessage(chatId, { text: `😕 Não encontrei resultados para *"${resto}"*.` }, { quoted: msg });
+            await sock.sendMessage(
+              chatId,
+              { text: `😕 Não encontrei resultados para *"${resto}"*.` },
+              { quoted: msg }
+            );
             continue;
           }
           await sock.sendMessage(
@@ -742,10 +783,7 @@ async function iniciarBot() {
             },
             { quoted: msg }
           );
-        }
-
-        // /create fig (apenas /create fig, sem /fig)
-        else if (cmd1 === '/create' && cmd2 === 'fig') {
+        } else if (cmd1 === '/create' && cmd2 === 'fig') {
           const midia = await baixarMidia(msg);
           if (!midia || midia.tipo === 'sticker') {
             await sock.sendMessage(chatId, { text: MSG_CREATE_FIG }, { quoted: msg });
@@ -753,11 +791,10 @@ async function iniciarBot() {
           }
           const webpBuffer = await criarFigurinha(midia.buffer, { animada: midia.animada });
           await sock.sendMessage(chatId, { sticker: webpBuffer }, { quoted: msg });
-        }
-
-        // /create pack
-        else if (cmd1 === '/create' && cmd2 === 'pack') {
-          const nomePack = sanitizarNomePack(partes[2]) || `pack_${senderId.replace(/\D/g, '').slice(-4) || 'user'}`;
+        } else if (cmd1 === '/create' && cmd2 === 'pack') {
+          const nomePack =
+            sanitizarNomePack(partes[2]) ||
+            `pack_${senderId.replace(/\D/g, '').slice(-4) || 'user'}`;
           sessoesPack.set(chaveSessao, {
             nomePack,
             etapa: 'quantidade',
@@ -771,10 +808,7 @@ async function iniciarBot() {
             },
             { quoted: msg }
           );
-        }
-
-        // /pack <tema> e /packs
-        else if (cmd1 === '/pack') {
+        } else if (cmd1 === '/pack') {
           const nomePack = sanitizarNomePack(partes[1]);
           if (!nomePack) {
             await sock.sendMessage(chatId, { text: '🎭 Use `/pack <tema>`.' }, { quoted: msg });
@@ -789,9 +823,16 @@ async function iniciarBot() {
             );
             continue;
           }
-          const arquivos = fs.readdirSync(pastaPack).filter((f) => f.endsWith('.webp')).slice(0, 50);
+          const arquivos = fs
+            .readdirSync(pastaPack)
+            .filter((f) => f.endsWith('.webp'))
+            .slice(0, 50);
           if (arquivos.length === 0) {
-            await sock.sendMessage(chatId, { text: `📦 O pack *${nomePack}* está vazio.` }, { quoted: msg });
+            await sock.sendMessage(
+              chatId,
+              { text: `📦 O pack *${nomePack}* está vazio.` },
+              { quoted: msg }
+            );
             continue;
           }
           for (const arq of arquivos) {
@@ -800,7 +841,9 @@ async function iniciarBot() {
           }
         } else if (cmd1 === '/packs') {
           const todos = fs.existsSync(PACKS_DIR)
-            ? fs.readdirSync(PACKS_DIR).filter((d) => fs.statSync(path.join(PACKS_DIR, d)).isDirectory())
+            ? fs
+                .readdirSync(PACKS_DIR)
+                .filter((d) => fs.statSync(path.join(PACKS_DIR, d)).isDirectory())
             : [];
           if (todos.length === 0) {
             await sock.sendMessage(
