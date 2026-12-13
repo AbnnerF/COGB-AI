@@ -14,7 +14,6 @@ const {
 } = require('@whiskeysockets/baileys');
 const { criarFigurinha } = require('./sticker');
 
-// Usa /tmp/cogb-ai-auth para não travar no volume /data cheio
 const AUTH_DIR = process.env.AUTH_DIR
   ? path.resolve(process.env.AUTH_DIR)
   : '/tmp/cogb-ai-auth';
@@ -81,16 +80,32 @@ async function streamToBuffer(stream) {
   return Buffer.concat(chunks);
 }
 
-async function baixarMidia(msg) {
-  const m = msg.message || {};
-  const quoted = m.extendedTextMessage?.contextInfo?.quotedMessage;
+function extrairTexto(message) {
+  if (!message) return '';
+  return (
+    message.conversation ||
+    message.extendedTextMessage?.text ||
+    message.imageMessage?.caption ||
+    message.videoMessage?.caption ||
+    message.ephemeralMessage?.message?.conversation ||
+    message.ephemeralMessage?.message?.extendedTextMessage?.text ||
+    message.ephemeralMessage?.message?.imageMessage?.caption ||
+    message.ephemeralMessage?.message?.videoMessage?.caption ||
+    ''
+  ).trim();
+}
 
-  if (m.imageMessage) {
-    const stream = await downloadContentFromMessage(m.imageMessage, 'image');
+async function baixarMidia(msg) {
+  const baseMsg =
+    msg.message?.ephemeralMessage?.message || msg.message || {};
+  const quoted = baseMsg.extendedTextMessage?.contextInfo?.quotedMessage;
+
+  if (baseMsg.imageMessage) {
+    const stream = await downloadContentFromMessage(baseMsg.imageMessage, 'image');
     return { buffer: await streamToBuffer(stream), animada: false };
   }
-  if (m.videoMessage) {
-    const stream = await downloadContentFromMessage(m.videoMessage, 'video');
+  if (baseMsg.videoMessage) {
+    const stream = await downloadContentFromMessage(baseMsg.videoMessage, 'video');
     return { buffer: await streamToBuffer(stream), animada: true };
   }
   if (quoted?.imageMessage) {
@@ -103,6 +118,15 @@ async function baixarMidia(msg) {
   }
   return null;
 }
+
+const TEXTO_MENU = [
+  '🤖 *MENU DO BOT*',
+  '',
+  '• `/menu` — Mostra este menu',
+  '• `/ligado` — Verifica se o bot está online',
+  '• `/dado` — Rola um dado de 1 a 6',
+  '• `/fig` — Cria figurinha de foto ou vídeo curto (envie ou responda a mídia)',
+].join('\n');
 
 async function iniciarBot() {
   fs.mkdirSync(AUTH_DIR, { recursive: true });
@@ -171,36 +195,52 @@ async function iniciarBot() {
     }
   });
 
-  sock.ev.on('messages.upsert', async ({ messages }) => {
+  sock.ev.on('messages.upsert', async ({ messages, type }) => {
+    if (type && type !== 'notify') return;
+
     for (const msg of messages || []) {
       if (!msg.message || msg.key?.fromMe) continue;
-      const chatId = msg.key.remoteJid;
-      const texto = (
-        msg.message.conversation ||
-        msg.message.extendedTextMessage?.text ||
-        msg.message.imageMessage?.caption ||
-        msg.message.videoMessage?.caption ||
-        ''
-      ).trim().toLowerCase();
 
-      if (texto === '/ligado') {
-        await sock.sendMessage(chatId, { text: '🟢 Bot base online e respondendo.' });
-      } else if (texto === '/dado') {
-        const n = Math.floor(Math.random() * 6) + 1;
-        await sock.sendMessage(chatId, { text: `🎲 Deu ${n}!` });
-      } else if (texto === '/fig' || texto === '/s' || texto === '/figurinhas') {
-        try {
+      const chatId = msg.key.remoteJid;
+      if (!chatId || chatId === 'status@broadcast') continue;
+
+      const textoRaw = extrairTexto(msg.message);
+      const comando = textoRaw.split(/\s+/)[0].toLowerCase();
+
+      if (!comando.startsWith('/')) continue;
+
+      console.log(`📩 Comando "${comando}" recebido de ${chatId}`);
+
+      try {
+        if (comando === '/menu' || comando === '/help' || comando === '/ajuda') {
+          await sock.sendMessage(chatId, { text: TEXTO_MENU }, { quoted: msg });
+        } else if (comando === '/ligado' || comando === '/ping') {
+          await sock.sendMessage(chatId, { text: '🟢 Bot base online e respondendo.' }, { quoted: msg });
+        } else if (comando === '/dado') {
+          const n = Math.floor(Math.random() * 6) + 1;
+          await sock.sendMessage(chatId, { text: `🎲 Deu ${n}!` }, { quoted: msg });
+        } else if (comando === '/fig' || comando === '/s' || comando === '/figurinhas') {
           const midia = await baixarMidia(msg);
           if (!midia) {
-            await sock.sendMessage(chatId, { text: 'Envie ou responda uma imagem/vídeo curto com `/fig`.' });
+            await sock.sendMessage(
+              chatId,
+              { text: 'Envie ou responda uma imagem/vídeo curto com `/fig`.' },
+              { quoted: msg }
+            );
             continue;
           }
           const webpBuffer = await criarFigurinha(midia.buffer, { animada: midia.animada });
           await sock.sendMessage(chatId, { sticker: webpBuffer }, { quoted: msg });
-        } catch (err) {
-          console.error('❌ [FALHA AO ENVIAR FIGURINHA]:', err?.message || err);
-          await sock.sendMessage(chatId, { text: 'Deu ruim pra criar a figurinha 😕 tenta de novo' });
         }
+      } catch (err) {
+        console.error(`❌ Erro ao executar ${comando}:`, err?.message || err);
+        try {
+          await sock.sendMessage(
+            chatId,
+            { text: 'Deu um erro ao processar esse comando 😕 tenta de novo.' },
+            { quoted: msg }
+          );
+        } catch (_) {}
       }
     }
   });
