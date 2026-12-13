@@ -21,7 +21,9 @@ const AUTH_DIR = process.env.AUTH_DIR
   : '/tmp/cogb-ai-auth-v3';
 
 const PACKS_DIR = '/tmp/chaim-packs';
-const BOT_NUMBER = String(process.env.BOT_NUMBER || '').replace(/\D/g, '');
+
+// Força modo QR Code ignorando qualquer sobra de BOT_NUMBER no ambiente
+const BOT_NUMBER = '';
 
 const sessoesPack = new Map();
 
