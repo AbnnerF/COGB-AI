@@ -21,18 +21,15 @@ try {
   ytdlpExec = require('yt-dlp-exec');
 } catch (_) {}
 
-// Usa /tmp por padrão para evitar ENOSPC nos volumes persistentes cheios
+// Salva a sessão em ./auth_info por padrão para não perder o login ao reiniciar
 const AUTH_DIR = process.env.AUTH_DIR
   ? path.resolve(process.env.AUTH_DIR)
-  : '/tmp/cogb-ai-auth-v3';
+  : path.resolve(__dirname, 'auth_info');
 
 const PACKS_DIR = '/tmp/chaim-packs';
 const AUDIO_TMP_DIR = '/tmp/chaim-audio';
 
-// Força modo QR Code ignorando qualquer sobra de BOT_NUMBER no ambiente
-const BOT_NUMBER = '';
-
-// Pausa mínima de 1 segundo entre envios para evitar "Aguardando mensagem..."
+// Pausa mínima de 1,1s entre envios para evitar "Aguardando mensagem..."
 const DELAY_ENVIO_MS = 1100;
 
 // Limite de duração (8 min) para não estourar RAM/CPU em vídeos longos
@@ -87,7 +84,7 @@ function esperar(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-// Serializa os envios por chat com espera de >= 1s para não atropelar chaves/sessões
+// Serializa os envios por chat com espera de >= 1,1s para não atropelar chaves/sessões
 function enviarSeguro(sock, chatId, conteudo, opcoes = {}) {
   const anterior = filaEnvioPorChat.get(chatId) || Promise.resolve();
   const tarefa = anterior
@@ -811,9 +808,13 @@ async function iniciarBot() {
   let pastaAuthAtiva = AUTH_DIR;
   try {
     fs.mkdirSync(pastaAuthAtiva, { recursive: true });
+    // Testa se a pasta permite escrita (para evitar ENOSPC em disco cheio)
+    const testeGravacao = path.join(pastaAuthAtiva, '.write_test');
+    fs.writeFileSync(testeGravacao, 'ok');
+    fs.unlinkSync(testeGravacao);
   } catch (err) {
-    console.error('⚠️ Falha ao criar AUTH_DIR, usando /tmp:', err?.message || err);
-    pastaAuthAtiva = '/tmp/cogb-ai-auth-fallback';
+    console.error('⚠️ Falha/disco cheio em AUTH_DIR, usando /tmp:', err?.message || err);
+    pastaAuthAtiva = '/tmp/cogb-ai-auth-v3';
     fs.mkdirSync(pastaAuthAtiva, { recursive: true });
   }
 
@@ -825,18 +826,14 @@ async function iniciarBot() {
   limparArquivosTmpESessaoAntiga(pastaAuthAtiva);
 
   console.log('📁 Pasta de autenticação ativa:', pastaAuthAtiva);
-  if (BOT_NUMBER) {
-    console.log('📱 Número configurado para pareamento:', BOT_NUMBER);
-  } else {
-    console.log('📷 Modo QR Code ativado (BOT_NUMBER vazio/removido).');
-  }
+  console.log('📷 Modo QR Code exclusivo ativado (pareamento por número desativado).');
 
   if (!GIPHY_API_KEY) {
     console.log('⚠️ GIPHY_API_KEY não definida; usando GIFs de backup.');
   }
 
   if (!ytdlpExec && !resolverCaminhoYtdlp()) {
-    console.log('⚠️ yt-dlp-exec / yt-dlp não encontrado; adicione yt-dlp-exec no package.json e faça redeploy.');
+    console.log('⚠️ yt-dlp-exec / yt-dlp não encontrado; instale yt-dlp-exec no package.json.');
   }
 
   const { state, saveCreds } = await useMultiFileAuthState(pastaAuthAtiva);
@@ -865,35 +862,14 @@ async function iniciarBot() {
     }
   });
 
-  let solicitouCodigo = false;
   let socketAtivo = true;
 
   sock.ev.on('connection.update', async ({ connection, lastDisconnect, qr }) => {
     if (!socketAtivo) return;
 
-    if (
-      (connection === 'connecting' || Boolean(qr)) &&
-      !state.creds.registered &&
-      BOT_NUMBER &&
-      !solicitouCodigo
-    ) {
-      solicitouCodigo = true;
-      setTimeout(async () => {
-        if (!socketAtivo || state.creds.registered) return;
-        try {
-          const codigo = await sock.requestPairingCode(BOT_NUMBER);
-          console.log('====================================');
-          console.log('CODIGO DE PAREAMENTO:', codigo);
-          console.log('====================================');
-        } catch (err) {
-          console.error('Erro ao pedir código de pareamento:', err?.message || err);
-        }
-      }, 3000);
-    }
-
-    if (qr && !BOT_NUMBER) {
+    if (qr) {
       console.log('====================================');
-      console.log('🔗 LINK DO QR CODE (abra no navegador):');
+      console.log('🔗 LINK DO QR CODE (abra no navegador para escanear):');
       console.log(`https://api.qrserver.com/v1/create-qr-code/?size=300x300&data=${encodeURIComponent(qr)}`);
       console.log('====================================');
       console.log('QR_TEXT:', qr);
@@ -910,7 +886,7 @@ async function iniciarBot() {
       console.log('Conexão fechada:', code || msgErro);
 
       if (sessaoInvalida) {
-        console.log('🧹 Limpando sessão expirada/inválida para gerar pareamento limpo...');
+        console.log('🧹 Sessão desconectada no celular. Limpando pasta para novo QR Code...');
         resetarPastaAuth(pastaAuthAtiva);
       }
 
@@ -920,7 +896,7 @@ async function iniciarBot() {
     }
 
     if (connection === 'open') {
-      console.log('✅ Bot conectado ao WhatsApp!');
+      console.log('✅ Bot conectado ao WhatsApp e sessão salva!');
     }
   });
 
@@ -1310,7 +1286,7 @@ async function iniciarBot() {
               {
                 text: [
                   `😕 Não consegui baixar o áudio de *${video.title}* agora.`,
-                  '💡 Adicione `yt-dlp-exec` no `package.json` e faça o redeploy para o servidor ter o binário `yt-dlp`.',
+                  '💡 Certifique-se de que `yt-dlp-exec` foi instalado (`npm install`).',
                 ].join('\n'),
               },
               { quoted: msg }
