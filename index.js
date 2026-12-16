@@ -201,6 +201,65 @@ async function enviarGifInteracao(sock, chatId, msg, tipo, frase, mentions) {
   await enviarSeguro(sock, chatId, { text: frase, mentions }, { quoted: msg });
 }
 
+async function buscarPacksStickerLy(tema) {
+  const termo = String(tema || '').trim();
+  if (!termo || typeof fetch !== 'function') return [];
+
+  const controller = new AbortController();
+  const timeoutId = setTimeout(() => controller.abort(), 8000);
+
+  try {
+    const endpoints = [
+      `https://api.sticker.ly/v4/stickerPack/search?keyword=${encodeURIComponent(termo)}&limit=5`,
+      `https://sticker.ly/api/search/pack?keyword=${encodeURIComponent(termo)}&page=1&size=5`,
+    ];
+
+    for (const endpoint of endpoints) {
+      const resp = await fetch(endpoint, {
+        method: 'GET',
+        headers: {
+          'User-Agent': 'StickerLy/2.16.0 (com.snowcorp.stickerly.android; Android 13)',
+          Accept: 'application/json',
+        },
+        signal: controller.signal,
+      });
+
+      if (!resp.ok) continue;
+      const data = await resp.json();
+      const lista =
+        data?.result?.stickerPacks ||
+        data?.result?.packs ||
+        data?.data?.stickerPacks ||
+        data?.stickerPacks ||
+        [];
+
+      if (Array.isArray(lista) && lista.length > 0) {
+        return lista.slice(0, 5).map((p, idx) => {
+          const titulo = p?.title || p?.name || `Pacote ${idx + 1}`;
+          const autor = p?.author?.name || p?.user?.displayName || '';
+          const qtd = p?.resourceFiles?.length || p?.stickersCount || p?.stickerCount || '';
+          const packId = p?.packId || p?.id || '';
+          const link =
+            p?.shareUrl ||
+            p?.url ||
+            (packId
+              ? `https://sticker.ly/s/${packId}`
+              : `https://sticker.ly/search?q=${encodeURIComponent(termo)}`);
+
+          return { titulo, autor, qtd, link };
+        });
+      }
+    }
+
+    return [];
+  } catch (err) {
+    console.error('⚠️ Erro na busca do Sticker.ly:', err?.message || err);
+    return [];
+  } finally {
+    clearTimeout(timeoutId);
+  }
+}
+
 function executarBinario(comando, args) {
   return new Promise((resolve, reject) => {
     execFile(
@@ -514,7 +573,7 @@ const TEXTO_MENU = `╭━━━━━━━━━━━━━━━━━━━
 └ Receba figurinhas de um tema.
 
 🔎 \`/packs <tema>\`
-└ Pesquise pacotes de figurinhas.
+└ Pesquise pacotes de figurinhas no Sticker.ly.
 
 🔄 \`/convert\`
 └ Converta figurinhas e mídias.
@@ -808,7 +867,6 @@ async function iniciarBot() {
   let pastaAuthAtiva = AUTH_DIR;
   try {
     fs.mkdirSync(pastaAuthAtiva, { recursive: true });
-    // Testa se a pasta permite escrita (para evitar ENOSPC em disco cheio)
     const testeGravacao = path.join(pastaAuthAtiva, '.write_test');
     fs.writeFileSync(testeGravacao, 'ok');
     fs.unlinkSync(testeGravacao);
@@ -1020,11 +1078,10 @@ async function iniciarBot() {
                 fs.writeFileSync(arquivoFig, item.buffer);
 
                 await enviarSeguro(sock, chatId, { sticker: item.buffer });
-                await enviarSeguro(sock, chatId, { text: `🏷️ *${item.nome}*` });
               }
 
               await enviarSeguro(sock, chatId, {
-                text: `✅ Pacote *${sessao.nomePack}* enviado com *${sessao.itens.length}* figurinha(s)!`,
+                text: `✅ Pacote *${sessao.nomePack}* criado com *${sessao.itens.length}* figurinha(s)!`,
               });
             } else {
               sessoesPack.set(chaveSessao, sessao);
@@ -1346,23 +1403,55 @@ async function iniciarBot() {
             await enviarSeguro(sock, chatId, { sticker: buf });
           }
         } else if (cmd1 === '/packs') {
-          const todos = fs.existsSync(PACKS_DIR)
-            ? fs
-                .readdirSync(PACKS_DIR)
-                .filter((d) => fs.statSync(path.join(PACKS_DIR, d)).isDirectory())
-            : [];
-          if (todos.length === 0) {
+          if (!resto) {
             await enviarSeguro(
               sock,
               chatId,
-              { text: '🔎 Nenhum pack criado ainda. Use `/create pack` para começar!' },
+              {
+                text: '🔎 Use `/packs <tema>` para buscar pacotes no Sticker.ly!\nExemplo: `/packs anime` ou `/packs meme`',
+              },
+              { quoted: msg }
+            );
+            continue;
+          }
+
+          await enviarSeguro(
+            sock,
+            chatId,
+            { text: `🔎 Buscando pacotes de *"${resto}"* no Sticker.ly...` },
+            { quoted: msg }
+          );
+
+          const resultados = await buscarPacksStickerLy(resto);
+
+          if (resultados.length > 0) {
+            const linhas = resultados.map((item, i) => {
+              const detalhes = [
+                item.autor ? `por ${item.autor}` : '',
+                item.qtd ? `${item.qtd} figs` : '',
+              ]
+                .filter(Boolean)
+                .join(' • ');
+
+              return `${i + 1}. *${item.titulo}*${detalhes ? ` (${detalhes})` : ''}\n🔗 ${item.link}`;
+            });
+
+            await enviarSeguro(
+              sock,
+              chatId,
+              {
+                text: `🎭 *Pacotes encontrados para "${resto}":*\n\n${linhas.join('\n\n')}`,
+              },
               { quoted: msg }
             );
           } else {
+            const linkBusca = `https://sticker.ly/search?q=${encodeURIComponent(resto)}`;
             await enviarSeguro(
               sock,
               chatId,
-              { text: `🔎 *Packs disponíveis:*\n${todos.map((p) => `• \`/pack ${p}\``).join('\n')}` },
+              {
+                text: `😕 Não consegui puxar os pacotes direto agora para *"${resto}"*.\n🔗 Pesquise aqui: ${linkBusca}`,
+              },
               { quoted: msg }
             );
           }
