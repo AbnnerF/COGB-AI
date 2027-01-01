@@ -2,9 +2,10 @@ require('dotenv').config();
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
+const { execFile } = require('child_process');
+const { promisify } = require('util');
 const pino = require('pino');
 const yts = require('yt-search');
-const youtubedl = require('youtube-dl-exec');
 const qrcode = require('qrcode-terminal');
 const {
   default: makeWASocket,
@@ -15,6 +16,8 @@ const {
 } = require('@whiskeysockets/baileys');
 
 const { criarFigurinha, extrairAudio } = require('./sticker');
+
+const execFileAsync = promisify(execFile);
 
 const AUTH_DIR = process.env.AUTH_DIR || './auth_info';
 const DATA_DIR = './chaim_data';
@@ -144,6 +147,47 @@ async function baixarBufferMidia(url, timeoutMs = 15000, maxBytes = 15 * 1024 * 
   }
 }
 
+async function normalizarGifParaMp4Buffer(bufferEntrada) {
+  const arqEntrada = criarTempPath('.bin');
+  const arqSaida = criarTempPath('.mp4');
+  fs.writeFileSync(arqEntrada, bufferEntrada);
+
+  try {
+    await execFileAsync(
+      'ffmpeg',
+      [
+        '-y',
+        '-i',
+        arqEntrada,
+        '-vf',
+        'scale=trunc(iw/2)*2:trunc(ih/2)*2,fps=15',
+        '-c:v',
+        'libx264',
+        '-pix_fmt',
+        'yuv420p',
+        '-profile:v',
+        'baseline',
+        '-level',
+        '3.0',
+        '-movflags',
+        '+faststart',
+        '-an',
+        arqSaida,
+      ],
+      { timeout: 30000 }
+    );
+
+    const mp4Buf = fs.readFileSync(arqSaida);
+    if (!mp4Buf.length) {
+      throw new Error('MP4 convertido ficou vazio.');
+    }
+    return mp4Buf;
+  } finally {
+    apagarTempSeguro(arqEntrada);
+    apagarTempSeguro(arqSaida);
+  }
+}
+
 async function extrairBufferDaMensagem(msg, tipoEsperado) {
   const quoted = msg.message?.extendedTextMessage?.contextInfo?.quotedMessage;
   const alvo = quoted || msg.message;
@@ -183,7 +227,7 @@ async function extrairBufferDaMensagem(msg, tipoEsperado) {
 }
 
 // ======================================================
-// GIPHY (INTERAÇÕES COM BUFFER + FALLBACK)
+// GIPHY (INTERAÇÕES COM MP4 NORMALIZADO + FALLBACK)
 // ======================================================
 const GIFS_PADRAO = {
   hug: [
@@ -212,8 +256,9 @@ async function buscarUrlGifGiphy(termo, fallbackLista = []) {
         const lista = (data.data || [])
           .map(
             (item) =>
-              item?.images?.downsized_medium?.url ||
+              item?.images?.downsized_medium?.mp4 ||
               item?.images?.original?.mp4 ||
+              item?.images?.downsized_medium?.url ||
               item?.images?.original?.url
           )
           .filter(Boolean);
@@ -242,19 +287,19 @@ async function enviarGifInteracao(sock, chatJid, msg, termoGiphy, legenda, menco
   try {
     bufferBaixado = await baixarBufferMidia(urlMidia);
   } catch (err) {
-    console.warn(`⚠️ Falha ao baixar GIF (${termoGiphy}) em Buffer:`, err.message);
+    console.warn(`⚠️ Falha ao baixar GIF (${termoGiphy}):`, err.message);
   }
 
   if (bufferBaixado) {
     try {
-      const ehMp4 = urlMidia.includes('.mp4');
+      const mp4Buffer = await normalizarGifParaMp4Buffer(bufferBaixado);
       await enviarSeguro(
         sock,
         chatJid,
         {
-          video: bufferBaixado,
+          video: mp4Buffer,
           gifPlayback: true,
-          mimetype: ehMp4 ? 'video/mp4' : 'video/mp4',
+          mimetype: 'video/mp4',
           caption: legenda,
           mentions: mencoes,
         },
@@ -262,7 +307,25 @@ async function enviarGifInteracao(sock, chatJid, msg, termoGiphy, legenda, menco
       );
       return;
     } catch (err) {
-      console.warn(`⚠️ Falha ao enviar Buffer de GIF (${termoGiphy}), tentando URL:`, err.message);
+      console.warn(`⚠️ Falha ao converter/enviar MP4 de GIF (${termoGiphy}):`, err.message);
+    }
+
+    try {
+      await enviarSeguro(
+        sock,
+        chatJid,
+        {
+          video: bufferBaixado,
+          gifPlayback: true,
+          mimetype: 'video/mp4',
+          caption: legenda,
+          mentions: mencoes,
+        },
+        { quoted: msg }
+      );
+      return;
+    } catch (err) {
+      console.warn(`⚠️ Falha ao enviar Buffer bruto de GIF (${termoGiphy}):`, err.message);
     }
   }
 
@@ -285,7 +348,7 @@ async function enviarGifInteracao(sock, chatJid, msg, termoGiphy, legenda, menco
 }
 
 // ======================================================
-// /PLAY COM YOUTUBE-DL-EXEC + FFMPEG
+// /PLAY COM YT-DLP + FFMPEG
 // ======================================================
 async function baixarAudioYoutube(consulta) {
   const busca = await yts(consulta);
@@ -298,16 +361,22 @@ async function baixarAudioYoutube(consulta) {
   const arquivoSaidaMp3 = `${baseTemp}.mp3`;
 
   try {
-    await youtubedl(video.url, {
-      extractAudio: true,
-      audioFormat: 'mp3',
-      audioQuality: '5',
-      output: `${baseTemp}.%(ext)s`,
-      noWarnings: true,
-      noCheckCertificates: true,
-      preferFreeFormats: true,
-      addHeader: ['referer:youtube.com', 'user-agent:Mozilla/5.0'],
-    });
+    await execFileAsync(
+      'yt-dlp',
+      [
+        '-x',
+        '--audio-format',
+        'mp3',
+        '--audio-quality',
+        '5',
+        '--no-warnings',
+        '--no-check-certificates',
+        '-o',
+        `${baseTemp}.%(ext)s`,
+        video.url,
+      ],
+      { timeout: 120000 }
+    );
 
     const candidato = fs.existsSync(arquivoSaidaMp3)
       ? arquivoSaidaMp3
@@ -317,7 +386,7 @@ async function baixarAudioYoutube(consulta) {
           .find((p) => p.startsWith(baseTemp) && fs.existsSync(p));
 
     if (!candidato) {
-      throw new Error('Arquivo de áudio não foi gerado pelo downloader.');
+      throw new Error('Arquivo de áudio não foi gerado pelo yt-dlp.');
     }
 
     const bufferAudio = fs.readFileSync(candidato);
