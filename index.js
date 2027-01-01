@@ -852,8 +852,14 @@ async function tratarMensagem(sock, msg) {
 // CONEXÃO BAILEYS (EXCLUSIVAMENTE POR QR CODE)
 // ======================================================
 let reconectando = false;
+let timerReconexao = null;
 
 async function iniciarBot() {
+  if (timerReconexao) {
+    clearTimeout(timerReconexao);
+    timerReconexao = null;
+  }
+
   const { state, saveCreds } = await useMultiFileAuthState(AUTH_DIR);
   const { version } = await fetchLatestBaileysVersion();
 
@@ -879,6 +885,10 @@ async function iniciarBot() {
 
     if (connection === 'open') {
       reconectando = false;
+      if (timerReconexao) {
+        clearTimeout(timerReconexao);
+        timerReconexao = null;
+      }
       console.log('✅ CHAIM-BOT conectado ao WhatsApp com sucesso!');
     }
 
@@ -889,14 +899,19 @@ async function iniciarBot() {
 
       console.warn(`🔌 Conexão encerrada (${motivo}). Deslogado: ${deslogado}`);
 
-      if (!deslogado && !reconectando) {
+      if (deslogado) {
+        reconectando = false;
+        console.log('⚠️ Sessão encerrada. Limpe /tmp/auth_info se precisar parear um novo QR Code.');
+        return;
+      }
+
+      if (!reconectando) {
         reconectando = true;
-        setTimeout(() => {
+        timerReconexao = setTimeout(() => {
           reconectando = false;
+          timerReconexao = null;
           iniciarBot().catch((err) => console.error('❌ Falha ao reconectar:', err.message));
         }, 4000);
-      } else if (deslogado) {
-        console.log('⚠️ Sessão encerrada. Limpe /tmp/auth_info se precisar parear um novo QR Code.');
       }
     }
   });
