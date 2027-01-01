@@ -19,15 +19,23 @@ const { criarFigurinha, extrairAudio } = require('./sticker');
 
 const execFileAsync = promisify(execFile);
 
-const AUTH_DIR = process.env.AUTH_DIR || './auth_info';
-const DATA_DIR = './chaim_data';
+function garantirDiretorioSeguro(dir) {
+  try {
+    fs.mkdirSync(dir, { recursive: true });
+    return dir;
+  } catch (_) {
+    const fallback = path.join('/tmp', path.basename(dir) || 'chaim_dir');
+    fs.mkdirSync(fallback, { recursive: true });
+    return fallback;
+  }
+}
+
+const AUTH_DIR = garantirDiretorioSeguro(process.env.AUTH_DIR || '/tmp/auth_info');
+const DATA_DIR = garantirDiretorioSeguro(process.env.DATA_DIR || '/tmp/chaim_data');
 const ADMIN_FILE = path.join(DATA_DIR, 'criador_admin.json');
 const GRUPOS_FILE = path.join(DATA_DIR, 'grupos_controle.json');
 const GIPHY_API_KEY = process.env.GIPHY_API_KEY || '';
 const PREFIXOS = ['/', '!', '.'];
-
-fs.mkdirSync(AUTH_DIR, { recursive: true });
-fs.mkdirSync(DATA_DIR, { recursive: true });
 
 // ======================================================
 // PERSISTÊNCIA DE DADOS (CRIADOR E GRUPOS)
@@ -886,7 +894,7 @@ async function iniciarBot() {
           iniciarBot().catch((err) => console.error('❌ Falha ao reconectar:', err.message));
         }, 4000);
       } else if (deslogado) {
-        console.log('⚠️ Sessão encerrada. Limpe ./auth_info se precisar parear um novo QR Code.');
+        console.log('⚠️ Sessão encerrada. Limpe /tmp/auth_info se precisar parear um novo QR Code.');
       }
     }
   });
