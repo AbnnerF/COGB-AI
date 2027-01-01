@@ -3,121 +3,101 @@ const os = require('os');
 const path = require('path');
 const { execFile } = require('child_process');
 const { promisify } = require('util');
+const sharp = require('sharp');
 
 const execFileAsync = promisify(execFile);
 
-async function criarFigurinha(buffer, opcoes = {}) {
-  if (!buffer || !Buffer.isBuffer(buffer) || buffer.length === 0) {
-    throw new Error('Buffer de mídia vazio ou inválido');
+function criarArquivoTemp(ext) {
+  return path.join(
+    os.tmpdir(),
+    `chaim_sticker_${Date.now()}_${Math.random().toString(36).slice(2, 8)}${ext}`
+  );
+}
+
+function removerArquivoSeguro(caminho) {
+  if (!caminho) return;
+  try {
+    if (fs.existsSync(caminho)) fs.unlinkSync(caminho);
+  } catch (_) {}
+}
+
+async function criarFigurinha(bufferMidia, opcoes = {}) {
+  const animada = Boolean(opcoes.animada);
+
+  if (!animada) {
+    return sharp(bufferMidia, { animated: false })
+      .resize(512, 512, {
+        fit: 'contain',
+        background: { r: 0, g: 0, b: 0, alpha: 0 },
+      })
+      .webp({ quality: 85 })
+      .toBuffer();
   }
 
-  const tmpDir = os.tmpdir();
-  const id = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
-  const extEntrada = opcoes.animada ? 'mp4' : 'img';
-  const entradaPath = path.join(tmpDir, `fig-in-${id}.${extEntrada}`);
-  const saidaPath = path.join(tmpDir, `fig-out-${id}.webp`);
+  const entrada = criarArquivoTemp('.mp4');
+  const saidaWebp = criarArquivoTemp('.webp');
+  fs.writeFileSync(entrada, bufferMidia);
 
   try {
-    await fs.promises.writeFile(entradaPath, buffer);
+    await execFileAsync(
+      'ffmpeg',
+      [
+        '-y',
+        '-i',
+        entrada,
+        '-t',
+        '6',
+        '-vf',
+        'scale=512:512:force_original_aspect_ratio=decrease:flags=lanczos,pad=512:512:(ow-iw)/2:(oh-ih)/2:color=0x00000000,fps=12',
+        '-c:v',
+        'libwebp',
+        '-loop',
+        '0',
+        '-preset',
+        'default',
+        '-an',
+        '-vsync',
+        '0',
+        saidaWebp,
+      ],
+      { timeout: 30000 }
+    );
 
-    const args = opcoes.animada
-      ? [
-          '-y',
-          '-i',
-          entradaPath,
-          '-t',
-          '8',
-          '-vf',
-          'fps=12,scale=512:512:force_original_aspect_ratio=decrease,pad=512:512:(ow-iw)/2:(oh-ih)/2:color=0x00000000',
-          '-vcodec',
-          'libwebp',
-          '-lossless',
-          '0',
-          '-compression_level',
-          '4',
-          '-q:v',
-          '50',
-          '-loop',
-          '0',
-          '-preset',
-          'default',
-          '-an',
-          '-vsync',
-          '0',
-          saidaPath,
-        ]
-      : [
-          '-y',
-          '-i',
-          entradaPath,
-          '-vf',
-          'scale=512:512:force_original_aspect_ratio=decrease,pad=512:512:(ow-iw)/2:(oh-ih)/2:color=0x00000000',
-          '-vcodec',
-          'libwebp',
-          '-lossless',
-          '0',
-          '-compression_level',
-          '4',
-          '-q:v',
-          '65',
-          '-preset',
-          'picture',
-          saidaPath,
-        ];
-
-    await execFileAsync('ffmpeg', args, { timeout: 30000 });
-    return await fs.promises.readFile(saidaPath);
-  } catch (err) {
-    console.error('❌ [ERRO FIGURINHA]:', err?.stack || err);
-    throw err;
-  } finally {
-    for (const arquivo of [entradaPath, saidaPath]) {
-      try {
-        await fs.promises.unlink(arquivo);
-      } catch (_) {}
+    const webpBuf = fs.readFileSync(saidaWebp);
+    if (!webpBuf.length) {
+      throw new Error('Figurinha animada vazia.');
     }
+    return webpBuf;
+  } finally {
+    removerArquivoSeguro(entrada);
+    removerArquivoSeguro(saidaWebp);
   }
 }
 
-async function extrairAudio(videoBuffer) {
-  if (!videoBuffer || !Buffer.isBuffer(videoBuffer) || videoBuffer.length === 0) {
-    throw new Error('Buffer de vídeo vazio ou inválido');
-  }
-
-  const tmpDir = os.tmpdir();
-  const id = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
-  const entradaPath = path.join(tmpDir, `vid-in-${id}.mp4`);
-  const saidaPath = path.join(tmpDir, `aud-out-${id}.mp3`);
+async function extrairAudio(bufferVideo) {
+  const entrada = criarArquivoTemp('.mp4');
+  const saidaMp3 = criarArquivoTemp('.mp3');
+  fs.writeFileSync(entrada, bufferVideo);
 
   try {
-    await fs.promises.writeFile(entradaPath, videoBuffer);
+    await execFileAsync(
+      'ffmpeg',
+      ['-y', '-i', entrada, '-vn', '-acodec', 'libmp3lame', '-q:a', '4', saidaMp3],
+      { timeout: 30000 }
+    );
 
-    const args = [
-      '-y',
-      '-i',
-      entradaPath,
-      '-vn',
-      '-acodec',
-      'libmp3lame',
-      '-ab',
-      '128k',
-      '-ar',
-      '44100',
-      saidaPath,
-    ];
-
-    await execFileAsync('ffmpeg', args, { timeout: 30000 });
-    return await fs.promises.readFile(saidaPath);
-  } catch (err) {
-    console.error('❌ [ERRO EXTRAIR AUDIO]:', err?.stack || err);
-    throw err;
-  } finally {
-    for (const arquivo of [entradaPath, saidaPath]) {
-      try {
-        await fs.promises.unlink(arquivo);
-      } catch (_) {}
+    const mp3Buf = fs.readFileSync(saidaMp3);
+    if (!mp3Buf.length) {
+      throw new Error('Áudio extraído ficou vazio.');
     }
+    return mp3Buf;
+  } finally {
+    removerArquivoSeguro(entrada);
+    removerArquivoSeguro(saidaMp3);
   }
 }
 
-module.exports = { criarFigurinha, extrairAudio };
+module.exports = {
+  criarFigurinha,
+  extrairAudio,
+};
