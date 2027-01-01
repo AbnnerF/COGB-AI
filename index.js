@@ -42,8 +42,14 @@ const GRUPOS_FILE = path.join(DATA_DIR, 'grupos_controle.json');
 const GIPHY_API_KEY = process.env.GIPHY_API_KEY || '';
 const PREFIXOS = ['/', '!', '.'];
 
+// Limite de duração para o /play (em segundos). 600 = 10 minutos.
+// Se ainda der crash no Deplexo, você pode baixar para 420 (7 min) ou 300 (5 min).
+const MAX_PLAY_SECONDS = Number.parseInt(process.env.MAX_PLAY_SECONDS || '600', 10);
+const MAX_PLAY_MINUTOS = Math.round(MAX_PLAY_SECONDS / 60);
+
 console.log('📁 AUTH_DIR ativo:', AUTH_DIR);
 console.log('📁 DATA_DIR ativo:', DATA_DIR);
+console.log(`⏱️ Limite do /play: ${MAX_PLAY_MINUTOS} minutos (${MAX_PLAY_SECONDS}s)`);
 
 // ======================================================
 // SESSÕES INTERATIVAS (/create fig E /create pack)
@@ -171,6 +177,18 @@ function limparArquivosPorPrefixo(baseTemp, arquivoExtra = null) {
       }
     }
   } catch (_) {}
+}
+
+function formatarDuracao(segundos) {
+  if (!Number.isFinite(segundos) || segundos <= 0) return 'desconhecida';
+  const total = Math.floor(segundos);
+  const horas = Math.floor(total / 3600);
+  const mins = Math.floor((total % 3600) / 60);
+  const segs = total % 60;
+  if (horas > 0) {
+    return `${horas}h ${String(mins).padStart(2, '0')}m ${String(segs).padStart(2, '0')}s`;
+  }
+  return `${mins}:${String(segs).padStart(2, '0')}`;
 }
 
 async function baixarBufferMidia(url, timeoutMs = 15000, maxBytes = 15 * 1024 * 1024) {
@@ -411,13 +429,23 @@ async function enviarGifInteracao(sock, chatJid, msg, termoGiphy, legenda, menco
 }
 
 // ======================================================
-// /PLAY COM YT-DLP + FFMPEG (ARQUIVO TEMPORÁRIO LEVE)
+// /PLAY COM VERIFICAÇÃO DE DURAÇÃO + YT-DLP LEVE
 // ======================================================
 async function baixarAudioYoutube(consulta) {
   const busca = await yts(consulta);
   const video = busca?.videos?.[0];
   if (!video || !video.url) {
     throw new Error('Nenhum resultado encontrado no YouTube.');
+  }
+
+  // Verifica se o vídeo é maior que o limite antes de baixar/converter
+  if (typeof video.seconds === 'number' && video.seconds > MAX_PLAY_SECONDS) {
+    const erroDuracao = new Error('VIDEO_MUITO_LONGO');
+    erroDuracao.code = 'VIDEO_MUITO_LONGO';
+    erroDuracao.titulo = video.title;
+    erroDuracao.duracao = video.timestamp || formatarDuracao(video.seconds);
+    erroDuracao.segundos = video.seconds;
+    throw erroDuracao;
   }
 
   const baseTemp = criarTempPath('');
@@ -430,8 +458,11 @@ async function baixarAudioYoutube(consulta) {
       '--audio-format',
       'mp3',
       '--audio-quality',
-      '6',
+      '7',
       '--no-playlist',
+      '--no-part',
+      '--concurrent-fragments',
+      '1',
       '--no-warnings',
       '--no-check-certificates',
       '-o',
@@ -1005,7 +1036,7 @@ async function tratarMensagem(sock, msg) {
           text:
             `🤖 *CHAIM-BOT — MENU*\n\n` +
             `• \`/menu\` — Exibe este menu\n` +
-            `• \`/play <música>\` — Baixa áudio do YouTube\n` +
+            `• \`/play <música>\` — Baixa áudio do YouTube (máx. ${MAX_PLAY_MINUTOS} min)\n` +
             `• \`/hug @usuario\` — Abraço com GIF\n` +
             `• \`/kiss @usuario\` — Beijo com GIF\n` +
             `• \`/punch @usuario\` — Soco com GIF\n` +
@@ -1044,6 +1075,24 @@ async function tratarMensagem(sock, msg) {
           { quoted: msg }
         );
       } catch (errPlay) {
+        if (errPlay?.code === 'VIDEO_MUITO_LONGO') {
+          await enviarSeguro(
+            sock,
+            chatJid,
+            {
+              text:
+                `⏱️ *Vídeo muito longo!*\n\n` +
+                `🎬 *Título:* ${errPlay.titulo}\n` +
+                `⌛ *Duração:* ${errPlay.duracao}\n` +
+                `⚠️ *Limite do bot:* até *${MAX_PLAY_MINUTOS} minutos*\n\n` +
+                `Esse vídeo tem mais do que eu consigo aguentar para converter em áudio sem cair o servidor.\n` +
+                `Mande o nome de um vídeo menor para eu transformar em áudio para você!`,
+            },
+            { quoted: msg }
+          );
+          return;
+        }
+
         console.error('❌ Erro ao baixar áudio no /play:', errPlay?.stderr || errPlay?.message || errPlay);
         await enviarSeguro(
           sock,
