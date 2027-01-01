@@ -15,7 +15,12 @@ const {
   downloadContentFromMessage,
 } = require('@whiskeysockets/baileys');
 
-const { criarFigurinha, extrairAudio } = require('./sticker');
+const {
+  criarFigurinha,
+  extrairAudio,
+  verificarImagemQuadrada,
+  normalizarModoEnquadramento,
+} = require('./sticker');
 
 const execFileAsync = promisify(execFile);
 
@@ -39,6 +44,28 @@ const PREFIXOS = ['/', '!', '.'];
 
 console.log('📁 AUTH_DIR ativo:', AUTH_DIR);
 console.log('📁 DATA_DIR ativo:', DATA_DIR);
+
+// ======================================================
+// SESSÕES INTERATIVAS (/create fig E /create pack)
+// ======================================================
+const sessoesFig = new Map();
+const sessoesPack = new Map();
+
+function chaveSessao(chatJid, remetenteJid) {
+  return `${chatJid}::${remetenteJid}`;
+}
+
+function mensagemEscolhaEnquadramento(motivoTexto = '') {
+  const cabecalho = motivoTexto ? `${motivoTexto}\n\n` : '';
+  return (
+    `${cabecalho}Como você quer esta figurinha?\n\n` +
+    `1️⃣ Recortada\n` +
+    `2️⃣ Original\n` +
+    `3️⃣ Esticada\n\n` +
+    `Responda com 1, 2 ou 3.\n\n` +
+    `🛑 Para cancelar: /cancel Fig`
+  );
+}
 
 // ======================================================
 // PERSISTÊNCIA DE DADOS (CRIADOR E GRUPOS)
@@ -199,37 +226,49 @@ async function normalizarGifParaMp4Buffer(bufferEntrada) {
   }
 }
 
-async function extrairBufferDaMensagem(msg, tipoEsperado) {
+function extrairInfoMidia(msg, tipoEsperado) {
   const quoted = msg.message?.extendedTextMessage?.contextInfo?.quotedMessage;
   const alvo = quoted || msg.message;
   if (!alvo) return null;
 
-  const mapaTipos = {
-    image: alvo.imageMessage,
-    video: alvo.videoMessage,
-    audio: alvo.audioMessage,
-    sticker: alvo.stickerMessage,
-  };
+  if ((!tipoEsperado || tipoEsperado === 'image') && alvo.imageMessage) {
+    return {
+      tipo: 'image',
+      mediaMsg: alvo.imageMessage,
+      legenda: (alvo.imageMessage.caption || '').trim(),
+    };
+  }
 
-  const mediaMsg =
-    tipoEsperado && mapaTipos[tipoEsperado]
-      ? mapaTipos[tipoEsperado]
-      : alvo.imageMessage ||
-        alvo.videoMessage ||
-        alvo.audioMessage ||
-        alvo.stickerMessage;
+  if ((!tipoEsperado || tipoEsperado === 'video') && alvo.videoMessage) {
+    return {
+      tipo: 'video',
+      mediaMsg: alvo.videoMessage,
+      legenda: (alvo.videoMessage.caption || '').trim(),
+    };
+  }
 
-  if (!mediaMsg) return null;
+  if ((!tipoEsperado || tipoEsperado === 'audio') && alvo.audioMessage) {
+    return {
+      tipo: 'audio',
+      mediaMsg: alvo.audioMessage,
+      legenda: '',
+    };
+  }
 
-  const tipoStream = alvo.imageMessage
-    ? 'image'
-    : alvo.videoMessage
-    ? 'video'
-    : alvo.audioMessage
-    ? 'audio'
-    : 'sticker';
+  if ((!tipoEsperado || tipoEsperado === 'sticker') && alvo.stickerMessage) {
+    return {
+      tipo: 'sticker',
+      mediaMsg: alvo.stickerMessage,
+      legenda: '',
+    };
+  }
 
-  const stream = await downloadContentFromMessage(mediaMsg, tipoStream);
+  return null;
+}
+
+async function baixarBufferDeInfoMidia(infoMidia) {
+  if (!infoMidia?.mediaMsg || !infoMidia?.tipo) return null;
+  const stream = await downloadContentFromMessage(infoMidia.mediaMsg, infoMidia.tipo);
   const chunks = [];
   for await (const chunk of stream) {
     chunks.push(chunk);
@@ -547,6 +586,319 @@ async function processarDecisaoGrupoAdmin(sock, textoLower, remetenteJid) {
 }
 
 // ======================================================
+// FLUXO INTERATIVO: /create fig E /create pack
+// ======================================================
+async function processarMidiaParaSessaoFig(sock, chatJid, msg, sessao, infoMidia) {
+  const bufferMidia = await baixarBufferDeInfoMidia(infoMidia);
+  if (!bufferMidia || !bufferMidia.length) {
+    throw new Error('Não foi possível baixar a mídia.');
+  }
+
+  const animada = infoMidia.tipo === 'video';
+  const nomeDesc = (infoMidia.legenda || '').trim();
+  const quadrada = animada ? false : await verificarImagemQuadrada(bufferMidia);
+
+  if (animada || !quadrada) {
+    sessao.etapa = 'aguardando_modo';
+    sessao.bufferMidia = bufferMidia;
+    sessao.animada = animada;
+    sessao.nomeDesc = nomeDesc;
+
+    const aviso = animada
+      ? '🎬 Recebi seu vídeo! Ele será recortado no formato de figurinha.'
+      : 'Essa imagem não é quadrada!';
+
+    await enviarSeguro(
+      sock,
+      chatJid,
+      { text: mensagemEscolhaEnquadramento(aviso) },
+      { quoted: msg }
+    );
+    return;
+  }
+
+  const webpBuffer = await criarFigurinha(bufferMidia, { animada: false, modo: 'original' });
+  sessoesFig.delete(sessao.chave);
+  await enviarSeguro(sock, chatJid, { sticker: webpBuffer }, { quoted: msg });
+  if (nomeDesc) {
+    await enviarSeguro(sock, chatJid, { text: `📝 Nome anotado: *${nomeDesc}*` }, { quoted: msg });
+  }
+}
+
+async function processarMidiaParaPack(sock, chatJid, msg, sessao, infoMidia) {
+  const bufferMidia = await baixarBufferDeInfoMidia(infoMidia);
+  if (!bufferMidia || !bufferMidia.length) {
+    await enviarSeguro(
+      sock,
+      chatJid,
+      { text: '⚠️ Não consegui ler essa mídia. Envie novamente.' },
+      { quoted: msg }
+    );
+    return;
+  }
+
+  const item = {
+    buffer: bufferMidia,
+    animada: infoMidia.tipo === 'video',
+    nome: (infoMidia.legenda || '').trim(),
+  };
+
+  sessao.itensPendentesModo.push(item);
+
+  if (!sessao.perguntandoModoAtual) {
+    sessao.perguntandoModoAtual = true;
+    const prox = sessao.itensPendentesModo[0];
+    const aviso = prox.animada
+      ? `🎬 Item ${sessao.itensGerados.length + sessao.itensPendentesModo.length}/${sessao.quantidade}: vídeo detectado (será recortado para figurinha).`
+      : `🖼️ Item ${sessao.itensGerados.length + sessao.itensPendentesModo.length}/${sessao.quantidade}: imagem recebida.`;
+
+    await enviarSeguro(
+      sock,
+      chatJid,
+      { text: mensagemEscolhaEnquadramento(aviso) },
+      { quoted: msg }
+    );
+  }
+}
+
+async function finalizarPackSeCompleto(sock, chatJid, msg, sessao) {
+  if (sessao.itensGerados.length < sessao.quantidade) {
+    const atual = sessao.itensGerados.length;
+    const total = sessao.quantidade;
+    await enviarSeguro(
+      sock,
+      chatJid,
+      {
+        text:
+          `✅ ${atual}/${total} mídia(s) recebida(s)!\n\n` +
+          `Manda a próxima foto ou vídeo. 📸🎬\n\n` +
+          `🛑 Para cancelar: /cancel pack`,
+      },
+      { quoted: msg }
+    );
+    return;
+  }
+
+  sessao.etapa = 'finalizando';
+  await enviarSeguro(
+    sock,
+    chatJid,
+    {
+      text:
+        `⏳ Tudo pronto! Aguarde um pouco que estou montando seu pack *${sessao.nomePack}* ` +
+        `com ${sessao.quantidade} figurinha(s)...`,
+    },
+    { quoted: msg }
+  );
+
+  for (const fig of sessao.itensGerados) {
+    await enviarSeguro(sock, chatJid, { sticker: fig.webpBuffer });
+  }
+
+  sessoesPack.delete(sessao.chave);
+  await enviarSeguro(
+    sock,
+    chatJid,
+    { text: `📦 Pack *${sessao.nomePack}* (${sessao.quantidade} figurinhas) enviado!` },
+    { quoted: msg }
+  );
+}
+
+async function tratarRespostaInterativa(sock, chatJid, remetenteJid, msg, texto) {
+  const chave = chaveSessao(chatJid, remetenteJid);
+  const textoLimpo = texto.trim();
+  const textoLower = textoLimpo.toLowerCase();
+
+  if (/^\/?cancel\s+fig$/i.test(textoLimpo)) {
+    if (sessoesFig.has(chave)) {
+      sessoesFig.delete(chave);
+      await enviarSeguro(sock, chatJid, { text: '🛑 Criação de figurinha cancelada.' }, { quoted: msg });
+      return true;
+    }
+  }
+
+  if (/^\/?cancel\s+pack$/i.test(textoLimpo)) {
+    if (sessoesPack.has(chave)) {
+      const s = sessoesPack.get(chave);
+      const recebidas = s.itensGerados.length + s.itensPendentesModo.length;
+      sessoesPack.delete(chave);
+      await enviarSeguro(
+        sock,
+        chatJid,
+        { text: `🛑 Criação do pack cancelada (${recebidas}/${s.quantidade} mídia(s) recebida(s)).` },
+        { quoted: msg }
+      );
+      return true;
+    }
+  }
+
+  const sessaoFig = sessoesFig.get(chave);
+  if (sessaoFig) {
+    if (sessaoFig.etapa === 'aguardando_midia') {
+      const infoMidia = extrairInfoMidia(msg);
+      if (infoMidia && (infoMidia.tipo === 'image' || infoMidia.tipo === 'video')) {
+        await processarMidiaParaSessaoFig(sock, chatJid, msg, sessaoFig, infoMidia);
+        return true;
+      }
+      await enviarSeguro(
+        sock,
+        chatJid,
+        { text: '📸 Mande 1 imagem ou vídeo curto, ou use `/cancel Fig` para cancelar.' },
+        { quoted: msg }
+      );
+      return true;
+    }
+
+    if (sessaoFig.etapa === 'aguardando_modo') {
+      if (['1', '2', '3'].includes(textoLower)) {
+        const modo = normalizarModoEnquadramento(textoLower);
+        const webpBuffer = await criarFigurinha(sessaoFig.bufferMidia, {
+          animada: sessaoFig.animada,
+          modo,
+        });
+        const nomeDesc = sessaoFig.nomeDesc;
+        sessoesFig.delete(chave);
+        await enviarSeguro(sock, chatJid, { sticker: webpBuffer }, { quoted: msg });
+        if (nomeDesc) {
+          await enviarSeguro(sock, chatJid, { text: `📝 Nome anotado: *${nomeDesc}*` }, { quoted: msg });
+        }
+        return true;
+      }
+      await enviarSeguro(
+        sock,
+        chatJid,
+        { text: '⚠️ Responda apenas com *1*, *2* ou *3* (ou `/cancel Fig` para cancelar).' },
+        { quoted: msg }
+      );
+      return true;
+    }
+  }
+
+  const sessaoPack = sessoesPack.get(chave);
+  if (sessaoPack) {
+    if (sessaoPack.etapa === 'aguardando_quantidade') {
+      const qtd = Number.parseInt(textoLimpo, 10);
+      if (!Number.isInteger(qtd) || qtd < 1 || qtd > 50) {
+        await enviarSeguro(
+          sock,
+          chatJid,
+          { text: '⚠️ Digite um número válido de *1 a 50* (ou `/cancel pack` para cancelar).' },
+          { quoted: msg }
+        );
+        return true;
+      }
+      sessaoPack.quantidade = qtd;
+      sessaoPack.etapa = 'aguardando_nome';
+      await enviarSeguro(
+        sock,
+        chatJid,
+        {
+          text:
+            `✅ Beleza! Vou criar um pack com ${qtd} figurinha(s).\n\n` +
+            `Agora escolha o nome do pack e envie somente o nome em uma mensagem. 📦\n\n` +
+            `Exemplo: Meu Pack de Memes\n\n` +
+            `🛑 Para cancelar: /cancel pack`,
+        },
+        { quoted: msg }
+      );
+      return true;
+    }
+
+    if (sessaoPack.etapa === 'aguardando_nome') {
+      if (!textoLimpo || textoLimpo.startsWith('/')) {
+        await enviarSeguro(
+          sock,
+          chatJid,
+          { text: '⚠️ Envie apenas o nome do pack em texto (ou `/cancel pack` para cancelar).' },
+          { quoted: msg }
+        );
+        return true;
+      }
+      sessaoPack.nomePack = textoLimpo.slice(0, 80);
+      sessaoPack.etapa = 'coletando_midias';
+      await enviarSeguro(
+        sock,
+        chatJid,
+        {
+          text:
+            `📦 Nome definido: ${sessaoPack.nomePack}\n\n` +
+            `Agora mande as ${sessaoPack.quantidade} fotos ou vídeos, um por vez. 📸🎬\n` +
+            `O bot vai transformar todas em figurinhas e montar o pack com esse nome.\n\n` +
+            `📊 Progresso: 0/${sessaoPack.quantidade}\n` +
+            `🛑 Para cancelar: /cancel pack`,
+        },
+        { quoted: msg }
+      );
+      return true;
+    }
+
+    if (sessaoPack.etapa === 'coletando_midias') {
+      if (sessaoPack.perguntandoModoAtual && sessaoPack.itensPendentesModo.length > 0) {
+        if (!['1', '2', '3'].includes(textoLower)) {
+          await enviarSeguro(
+            sock,
+            chatJid,
+            { text: '⚠️ Responda com *1*, *2* ou *3* para esta figurinha (ou `/cancel pack`).' },
+            { quoted: msg }
+          );
+          return true;
+        }
+
+        const atualItem = sessaoPack.itensPendentesModo.shift();
+        const modo = normalizarModoEnquadramento(textoLower);
+        const webpBuffer = await criarFigurinha(atualItem.buffer, {
+          animada: atualItem.animada,
+          modo,
+        });
+
+        sessaoPack.itensGerados.push({
+          webpBuffer,
+          nome: atualItem.nome,
+        });
+
+        if (sessaoPack.itensPendentesModo.length > 0) {
+          const prox = sessaoPack.itensPendentesModo[0];
+          const aviso = prox.animada
+            ? `🎬 Próximo item (${sessaoPack.itensGerados.length + 1}/${sessaoPack.quantidade}): vídeo.`
+            : `🖼️ Próximo item (${sessaoPack.itensGerados.length + 1}/${sessaoPack.quantidade}): imagem.`;
+          await enviarSeguro(
+            sock,
+            chatJid,
+            { text: mensagemEscolhaEnquadramento(aviso) },
+            { quoted: msg }
+          );
+          return true;
+        }
+
+        sessaoPack.perguntandoModoAtual = false;
+        await finalizarPackSeCompleto(sock, chatJid, msg, sessaoPack);
+        return true;
+      }
+
+      const infoMidia = extrairInfoMidia(msg);
+      if (infoMidia && (infoMidia.tipo === 'image' || infoMidia.tipo === 'video')) {
+        await processarMidiaParaPack(sock, chatJid, msg, sessaoPack, infoMidia);
+        return true;
+      }
+
+      await enviarSeguro(
+        sock,
+        chatJid,
+        {
+          text:
+            `📸 Mande fotos ou vídeos para o pack (${sessaoPack.itensGerados.length}/${sessaoPack.quantidade}) ` +
+            `ou use \`/cancel pack\` para cancelar.`,
+        },
+        { quoted: msg }
+      );
+      return true;
+    }
+  }
+
+  return false;
+}
+
+// ======================================================
 // COMANDOS DO BOT
 // ======================================================
 function extrairAlvoMencionado(msg) {
@@ -580,48 +932,68 @@ async function tratarMensagem(sock, msg) {
     '';
 
   const texto = textoBruto.trim();
-  if (!texto) return;
+  const infoMidiaDireta = extrairInfoMidia(msg);
 
-  const textoSemBarra = texto.replace(/^[\/!.]+/, '').trim();
-  if (/^chaim-bot-admin01$/i.test(textoSemBarra)) {
-    const resultado = registrarCriadorUnico(remitenteJid);
-    if (resultado.registradoAgora) {
-      await enviarSeguro(
-        sock,
-        chatJid,
-        {
-          text:
-            `👑 *Criador registrado com sucesso!*\n` +
-            `Número fixado: \`${resultado.estado.criadorNumero}\`\n` +
-            `Este comando de uso único foi bloqueado permanentemente.`,
-        },
-        { quoted: msg }
-      );
-    } else {
-      await enviarSeguro(
-        sock,
-        chatJid,
-        {
-          text: '🔒 O comando `chaim-bot-admin01` já foi utilizado e está bloqueado.',
-        },
-        { quoted: msg }
-      );
+  if (!texto && !infoMidiaDireta) return;
+
+  if (texto) {
+    const textoSemBarra = texto.replace(/^[\/!.]+/, '').trim();
+    if (/^chaim-bot-admin01$/i.test(textoSemBarra)) {
+      const resultado = registrarCriadorUnico(remitenteJid);
+      if (resultado.registradoAgora) {
+        await enviarSeguro(
+          sock,
+          chatJid,
+          {
+            text:
+              `👑 *Criador registrado com sucesso!*\n` +
+              `Número fixado: \`${resultado.estado.criadorNumero}\`\n` +
+              `Este comando de uso único foi bloqueado permanentemente.`,
+          },
+          { quoted: msg }
+        );
+      } else {
+        await enviarSeguro(
+          sock,
+          chatJid,
+          {
+            text: '🔒 O comando `chaim-bot-admin01` já foi utilizado e está bloqueado.',
+          },
+          { quoted: msg }
+        );
+      }
+      return;
     }
+
+    if (!ehGrupo) {
+      const tratadoAdmin = await processarDecisaoGrupoAdmin(sock, texto.toLowerCase(), remitenteJid);
+      if (tratadoAdmin) return;
+    }
+  }
+
+  const prefixoUsado = texto ? PREFIXOS.find((p) => texto.startsWith(p)) : null;
+
+  if (!prefixoUsado) {
+    const respondeuInterativo = await tratarRespostaInterativa(
+      sock,
+      chatJid,
+      remitenteJid,
+      msg,
+      texto || ''
+    );
+    if (respondeuInterativo) return;
     return;
   }
-
-  if (!ehGrupo) {
-    const tratadoAdmin = await processarDecisaoGrupoAdmin(sock, texto.toLowerCase(), remitenteJid);
-    if (tratadoAdmin) return;
-  }
-
-  const prefixoUsado = PREFIXOS.find((p) => texto.startsWith(p));
-  if (!prefixoUsado) return;
 
   const corpo = texto.slice(prefixoUsado.length).trim();
   const partes = corpo.split(/\s+/);
   const comando = (partes[0] || '').toLowerCase();
   const argumentos = corpo.slice(partes[0].length).trim();
+
+  if (comando === 'cancel') {
+    await tratarRespostaInterativa(sock, chatJid, remitenteJid, msg, `/${corpo}`);
+    return;
+  }
 
   console.log(`📩 Comando "${comando} ${argumentos}".trim() recebido de ${remitenteJid}`);
 
@@ -639,7 +1011,9 @@ async function tratarMensagem(sock, msg) {
             `• \`/hug @usuario\` — Abraço com GIF\n` +
             `• \`/kiss @usuario\` — Beijo com GIF\n` +
             `• \`/punch @usuario\` — Soco com GIF\n` +
-            `• \`/create pack\` — Cria figurinha limpa (imagem ou vídeo curto)\n` +
+            `• \`/create fig\` — Cria 1 figurinha (antes ou junto da mídia)\n` +
+            `• \`/create pack\` — Cria pack de 1 a 50 figurinhas\n` +
+            `• \`/cancel Fig\` ou \`/cancel pack\` — Cancela o fluxo ativo\n` +
             `• \`/packs <tema>\` — Busca packs no Sticker.ly\n` +
             `• \`/figsom\` — Envia figurinha e extrai o áudio`,
         },
@@ -717,44 +1091,78 @@ async function tratarMensagem(sock, msg) {
     }
 
     case 'create': {
-      if (argumentos.toLowerCase() !== 'pack') {
+      const sub = argumentos.toLowerCase();
+
+      if (sub === 'pack') {
+        const chave = chaveSessao(chatJid, remitenteJid);
+        sessoesFig.delete(chave);
+        sessoesPack.set(chave, {
+          chave,
+          etapa: 'aguardando_quantidade',
+          quantidade: 0,
+          nomePack: '',
+          itensPendentesModo: [],
+          perguntandoModoAtual: false,
+          itensGerados: [],
+        });
+
         await enviarSeguro(
           sock,
           chatJid,
-          { text: '🖼️ Use `/create pack` respondendo ou enviando uma imagem ou vídeo curto.' },
+          {
+            text:
+              `📦 Criar Pack de Figurinhas\n\n` +
+              `Quantas figurinhas você quer no pack?\n` +
+              `Digite um número de 1 a 50.\n\n` +
+              `Para cancelar: /cancel pack`,
+          },
           { quoted: msg }
         );
         return;
       }
 
-      const quoted = msg.message?.extendedTextMessage?.contextInfo?.quotedMessage;
-      const alvo = quoted || msg.message;
-      const ehVideo = Boolean(alvo?.videoMessage);
-      const ehImagem = Boolean(alvo?.imageMessage);
+      if (sub === 'fig' || sub === 'f') {
+        const chave = chaveSessao(chatJid, remitenteJid);
+        sessoesPack.delete(chave);
 
-      if (!ehImagem && !ehVideo) {
+        const sessao = {
+          chave,
+          etapa: 'aguardando_midia',
+          bufferMidia: null,
+          animada: false,
+          nomeDesc: '',
+        };
+        sessoesFig.set(chave, sessao);
+
+        if (infoMidiaDireta && (infoMidiaDireta.tipo === 'image' || infoMidiaDireta.tipo === 'video')) {
+          await processarMidiaParaSessaoFig(sock, chatJid, msg, sessao, infoMidiaDireta);
+          return;
+        }
+
         await enviarSeguro(
           sock,
           chatJid,
-          { text: '⚠️ Envie ou responda uma imagem ou vídeo curto para usar `/create pack`.' },
+          {
+            text:
+              `🖼️ Mande *1 imagem ou vídeo curto* de boas!\n` +
+              `💡 Se quiser um nome/descrição na figurinha, escreva o nome no *título/legenda* da foto ou vídeo.\n` +
+              `🎬 Se mandar vídeo, ele será recortado certinho no formato de figurinha.\n\n` +
+              `🛑 Para cancelar: /cancel Fig`,
+          },
           { quoted: msg }
         );
         return;
       }
 
-      try {
-        const bufferMidia = await extrairBufferDaMensagem(msg, ehVideo ? 'video' : 'image');
-        const webpBuffer = await criarFigurinha(bufferMidia, { animada: ehVideo });
-        await enviarSeguro(sock, chatJid, { sticker: webpBuffer }, { quoted: msg });
-      } catch (errSticker) {
-        console.error('❌ Erro no /create pack:', errSticker.message);
-        await enviarSeguro(
-          sock,
-          chatJid,
-          { text: '❌ Não consegui gerar a figurinha com essa mídia.' },
-          { quoted: msg }
-        );
-      }
+      await enviarSeguro(
+        sock,
+        chatJid,
+        {
+          text:
+            `🖼️ Use \`/create fig\` para criar 1 figurinha ou \`/create pack\` para montar um pack de 1 a 50 figurinhas.`,
+        },
+        { quoted: msg }
+      );
       break;
     }
 
@@ -806,11 +1214,8 @@ async function tratarMensagem(sock, msg) {
     }
 
     case 'figsom': {
-      const quoted = msg.message?.extendedTextMessage?.contextInfo?.quotedMessage;
-      const alvo = quoted || msg.message;
-      const videoMsg = alvo?.videoMessage;
-
-      if (!videoMsg) {
+      const infoVideo = extrairInfoMidia(msg, 'video');
+      if (!infoVideo) {
         await enviarSeguro(
           sock,
           chatJid,
@@ -821,9 +1226,9 @@ async function tratarMensagem(sock, msg) {
       }
 
       try {
-        const bufferVideo = await extrairBufferDaMensagem(msg, 'video');
+        const bufferVideo = await baixarBufferDeInfoMidia(infoVideo);
         const [webpBuffer, mp3Buffer] = await Promise.all([
-          criarFigurinha(bufferVideo, { animada: true }),
+          criarFigurinha(bufferVideo, { animada: true, modo: 'original' }),
           extrairAudio(bufferVideo),
         ]);
 
