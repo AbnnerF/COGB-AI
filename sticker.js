@@ -21,22 +21,57 @@ function removerArquivoSeguro(caminho) {
   } catch (_) {}
 }
 
+function normalizarModoEnquadramento(modo = '') {
+  const m = String(modo).toLowerCase().trim();
+  if (m === '1' || m === 'recortada' || m === 'cover') return 'recortada';
+  if (m === '3' || m === 'esticada' || m === 'fill') return 'esticada';
+  return 'original';
+}
+
+async function verificarImagemQuadrada(bufferImagem) {
+  try {
+    const meta = await sharp(bufferImagem, { animated: false }).metadata();
+    if (!meta.width || !meta.height) return false;
+    const diffRatio = Math.abs(meta.width - meta.height) / Math.max(meta.width, meta.height);
+    return diffRatio <= 0.03;
+  } catch (_) {
+    return false;
+  }
+}
+
 async function criarFigurinha(bufferMidia, opcoes = {}) {
   const animada = Boolean(opcoes.animada);
+  const modo = normalizarModoEnquadramento(opcoes.modo || 'original');
 
   if (!animada) {
-    return sharp(bufferMidia, { animated: false })
-      .resize(512, 512, {
+    let pipeline = sharp(bufferMidia, { animated: false });
+    if (modo === 'recortada') {
+      pipeline = pipeline.resize(512, 512, { fit: 'cover', position: 'centre' });
+    } else if (modo === 'esticada') {
+      pipeline = pipeline.resize(512, 512, { fit: 'fill' });
+    } else {
+      pipeline = pipeline.resize(512, 512, {
         fit: 'contain',
         background: { r: 0, g: 0, b: 0, alpha: 0 },
-      })
-      .webp({ quality: 85 })
-      .toBuffer();
+      });
+    }
+    return pipeline.webp({ quality: 85 }).toBuffer();
   }
 
   const entrada = criarArquivoTemp('.mp4');
   const saidaWebp = criarArquivoTemp('.webp');
   fs.writeFileSync(entrada, bufferMidia);
+
+  let filtroVideo;
+  if (modo === 'recortada') {
+    filtroVideo =
+      'scale=512:512:force_original_aspect_ratio=increase:flags=lanczos,crop=512:512,fps=12';
+  } else if (modo === 'esticada') {
+    filtroVideo = 'scale=512:512:flags=lanczos,fps=12';
+  } else {
+    filtroVideo =
+      'scale=512:512:force_original_aspect_ratio=decrease:flags=lanczos,pad=512:512:(ow-iw)/2:(oh-ih)/2:color=0x00000000,fps=12';
+  }
 
   try {
     await execFileAsync(
@@ -48,7 +83,7 @@ async function criarFigurinha(bufferMidia, opcoes = {}) {
         '-t',
         '6',
         '-vf',
-        'scale=512:512:force_original_aspect_ratio=decrease:flags=lanczos,pad=512:512:(ow-iw)/2:(oh-ih)/2:color=0x00000000,fps=12',
+        filtroVideo,
         '-c:v',
         'libwebp',
         '-loop',
@@ -100,4 +135,6 @@ async function extrairAudio(bufferVideo) {
 module.exports = {
   criarFigurinha,
   extrairAudio,
+  verificarImagemQuadrada,
+  normalizarModoEnquadramento,
 };
