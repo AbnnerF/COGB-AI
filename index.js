@@ -21,13 +21,17 @@ try {
   ytdlpExec = require('yt-dlp-exec');
 } catch (_) {}
 
-// Salva a sessão em ./auth_info por padrão para não perder o login ao reiniciar
+// Sessão persistente na pasta do projeto por padrão para não perder login ao reiniciar
 const AUTH_DIR = process.env.AUTH_DIR
   ? path.resolve(process.env.AUTH_DIR)
   : path.resolve(__dirname, 'auth_info');
 
-const PACKS_DIR = '/tmp/chaim-packs';
-const AUDIO_TMP_DIR = '/tmp/chaim-audio';
+const DATA_DIR = path.resolve(__dirname, 'chaim_data');
+const PACKS_DIR = path.join(DATA_DIR, 'packs');
+const AUDIO_TMP_DIR = path.join(DATA_DIR, 'audio_tmp');
+const ESTADO_UNICO_FILE = path.join(DATA_DIR, 'comando_unico.json');
+const CRIADOR_FILE = path.join(DATA_DIR, 'criador_admin.json');
+const GRUPOS_FILE = path.join(DATA_DIR, 'grupos_controle.json');
 
 // Pausa mínima de 1,1s entre envios para evitar "Aguardando mensagem..."
 const DELAY_ENVIO_MS = 1100;
@@ -35,7 +39,11 @@ const DELAY_ENVIO_MS = 1100;
 // Limite de duração (8 min) para não estourar RAM/CPU em vídeos longos
 const MAX_DURACAO_PLAY_SEG = 8 * 60;
 
+// Limite de 1 MB para tentar envio nativo de figurinha com som
+const MAX_SOUND_BYTES = 1024 * 1024;
+
 const GIPHY_API_KEY = String(process.env.GIPHY_API_KEY || '').trim();
+const ADMIN_NOTIFY_JID = `${String(process.env.ADMIN_NOTIFY_NUMBER || '5565996799870').replace(/\D/g, '')}@s.whatsapp.net`;
 
 const TERMOS_GIPHY = {
   kiss: ['anime kiss', 'cute kiss'],
@@ -84,7 +92,7 @@ function esperar(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-// Serializa os envios por chat com espera de >= 1,1s para não atropelar chaves/sessões
+// Serializa os envios por chat com espera de >= 1,1s para evitar falhas de criptografia/sessão
 function enviarSeguro(sock, chatId, conteudo, opcoes = {}) {
   const anterior = filaEnvioPorChat.get(chatId) || Promise.resolve();
   const tarefa = anterior
@@ -104,6 +112,111 @@ function enfileirarDownloadPlay(fn) {
   const execucao = filaDownloadPlay.catch(() => {}).then(fn);
   filaDownloadPlay = execucao.catch(() => {});
   return execucao;
+}
+
+function carregarEstadoUnico() {
+  try {
+    if (fs.existsSync(ESTADO_UNICO_FILE)) {
+      const raw = fs.readFileSync(ESTADO_UNICO_FILE, 'utf8');
+      const parsed = JSON.parse(raw);
+      return Boolean(parsed?.usado);
+    }
+  } catch (_) {}
+  return false;
+}
+
+function salvarEstadoUnico(usado) {
+  try {
+    fs.mkdirSync(DATA_DIR, { recursive: true });
+    fs.writeFileSync(
+      ESTADO_UNICO_FILE,
+      JSON.stringify({ usado: Boolean(usado), atualizadoEm: new Date().toISOString() }, null, 2)
+    );
+  } catch (err) {
+    console.error('⚠️ Erro ao salvar estado do comando único:', err?.message || err);
+  }
+}
+
+function carregarEstadoCriador() {
+  try {
+    if (fs.existsSync(CRIADOR_FILE)) {
+      const data = JSON.parse(fs.readFileSync(CRIADOR_FILE, 'utf8'));
+      return {
+        criadorJid: data?.criadorJid || null,
+        bloqueado: Boolean(data?.bloqueado),
+      };
+    }
+  } catch (_) {}
+  return { criadorJid: null, bloqueado: false };
+}
+
+function salvarEstadoCriador(estado) {
+  try {
+    fs.mkdirSync(DATA_DIR, { recursive: true });
+    fs.writeFileSync(
+      CRIADOR_FILE,
+      JSON.stringify(
+        {
+          criadorJid: estado.criadorJid || null,
+          bloqueado: Boolean(estado.bloqueado),
+          atualizadoEm: new Date().toISOString(),
+        },
+        null,
+        2
+      )
+    );
+  } catch (err) {
+    console.error('⚠️ Erro ao salvar estado do criador:', err?.message || err);
+  }
+}
+
+function carregarControleGrupos() {
+  try {
+    if (fs.existsSync(GRUPOS_FILE)) {
+      const data = JSON.parse(fs.readFileSync(GRUPOS_FILE, 'utf8'));
+      return {
+        permitidos: new Set(Array.isArray(data?.permitidos) ? data.permitidos : []),
+        pendentes: new Set(Array.isArray(data?.pendentes) ? data.pendentes : []),
+      };
+    }
+  } catch (_) {}
+  return { permitidos: new Set(), pendentes: new Set() };
+}
+
+function salvarControleGrupos(controle) {
+  try {
+    fs.mkdirSync(DATA_DIR, { recursive: true });
+    fs.writeFileSync(
+      GRUPOS_FILE,
+      JSON.stringify(
+        {
+          permitidos: Array.from(controle.permitidos),
+          pendentes: Array.from(controle.pendentes),
+          atualizadoEm: new Date().toISOString(),
+        },
+        null,
+        2
+      )
+    );
+  } catch (err) {
+    console.error('⚠️ Erro ao salvar controle de grupos:', err?.message || err);
+  }
+}
+
+let comandoUnicoUsado = carregarEstadoUnico();
+let estadoCriador = carregarEstadoCriador();
+const controleGrupos = carregarControleGrupos();
+
+function obterDestinoNotificacaoAdmin() {
+  return estadoCriador.criadorJid || ADMIN_NOTIFY_JID;
+}
+
+function mesmoRemetente(jidA, jidB) {
+  if (!jidA || !jidB) return false;
+  if (jidA === jidB) return true;
+  const numA = String(jidA).split('@')[0].split(':')[0].replace(/\D/g, '');
+  const numB = String(jidB).split('@')[0].split(':')[0].replace(/\D/g, '');
+  return Boolean(numA && numB && numA === numB);
 }
 
 function duracaoParaSegundos(video) {
@@ -130,6 +243,30 @@ function sortearBackup(tipo) {
   const lista = GIFS_BACKUP[tipo] || [];
   if (!lista.length) return null;
   return lista[Math.floor(Math.random() * lista.length)];
+}
+
+async function baixarBufferMidia(urlMidia) {
+  if (!urlMidia || typeof fetch !== 'function') return null;
+  const controller = new AbortController();
+  const timeoutId = setTimeout(() => controller.abort(), 9000);
+  try {
+    const resp = await fetch(urlMidia, {
+      method: 'GET',
+      headers: {
+        'User-Agent': 'Mozilla/5.0',
+      },
+      signal: controller.signal,
+    });
+    if (!resp.ok) return null;
+    const arrayBuffer = await resp.arrayBuffer();
+    const buf = Buffer.from(arrayBuffer);
+    if (!buf.length || buf.length > 15 * 1024 * 1024) return null;
+    return buf;
+  } catch (_) {
+    return null;
+  } finally {
+    clearTimeout(timeoutId);
+  }
 }
 
 async function buscarGifNaGiphy(tipo) {
@@ -180,6 +317,26 @@ async function enviarGifInteracao(sock, chatId, msg, tipo, frase, mentions) {
   const urlsParaTentar = [urlGiphy, sortearBackup(tipo)].filter(Boolean);
 
   for (const urlMidia of urlsParaTentar) {
+    const bufferBaixado = await baixarBufferMidia(urlMidia);
+    if (bufferBaixado) {
+      try {
+        await enviarSeguro(
+          sock,
+          chatId,
+          {
+            video: bufferBaixado,
+            gifPlayback: true,
+            caption: frase,
+            mentions,
+          },
+          { quoted: msg }
+        );
+        return;
+      } catch (err) {
+        console.error(`⚠️ Falha ao enviar buffer de GIF (${tipo}):`, err?.message || err);
+      }
+    }
+
     try {
       await enviarSeguro(
         sock,
@@ -491,6 +648,30 @@ async function baixarMidia(msg) {
   return null;
 }
 
+async function baixarAudioParaFigSom(msg) {
+  const baseMsg = msg.message?.ephemeralMessage?.message || msg.message || {};
+  const quoted = baseMsg.extendedTextMessage?.contextInfo?.quotedMessage;
+
+  if (quoted?.audioMessage) {
+    const stream = await downloadContentFromMessage(quoted.audioMessage, 'audio');
+    return {
+      buffer: await streamToBuffer(stream),
+      mimetype: quoted.audioMessage.mimetype || 'audio/mpeg',
+    };
+  }
+
+  if (quoted?.videoMessage) {
+    const stream = await downloadContentFromMessage(quoted.videoMessage, 'video');
+    const videoBuffer = await streamToBuffer(stream);
+    return {
+      buffer: await extrairAudio(videoBuffer),
+      mimetype: 'audio/mpeg',
+    };
+  }
+
+  return null;
+}
+
 const TEXTO_MENU = `╭━━━━━━━━━━━━━━━━━━━━━━━━━━╮
 ┃       🤖 *CHAIM-BOT*       ┃
 ┃       ✨ *MENU PRINCIPAL*  ┃
@@ -498,7 +679,7 @@ const TEXTO_MENU = `╭━━━━━━━━━━━━━━━━━━━
 
 👋 Olá! Seja bem-vindo ao menu do *CHAIM-BOT*!
 
-🤖 Aqui você encontra jogos, inteligência artificial, figurinhas, música e muito mais!
+🤖 Aqui você encontra jogos, figurinhas, música e muito mais!
 
 ━━━━━━━━━━━━━━━━━━━━━━━━━━
 🎮 *01 — DIVERSÃO & INTERAÇÕES*
@@ -506,15 +687,6 @@ const TEXTO_MENU = `╭━━━━━━━━━━━━━━━━━━━
 
 🎯 \`/forca\`
 └ Jogo da Forca.
-
-🧠 \`/quiz\`
-└ Crie e participe de quizzes.
-
-⚔️ \`/duelo @pessoa\`
-└ Desafie alguém para um duelo.
-
-🏆 \`/tops\`
-└ Veja os rankings.
 
 🎲 \`/dado\`
 └ Role um dado.
@@ -535,32 +707,20 @@ const TEXTO_MENU = `╭━━━━━━━━━━━━━━━━━━━
 └ Eliminação fictícia.
 
 ━━━━━━━━━━━━━━━━━━━━━━━━━━
-🃏 *02 — SISTEMA UNO*
-━━━━━━━━━━━━━━━━━━━━━━━━━━
-
-🃏 \`/uno\`
-└ Acesse o sistema UNO.
-
-👥 \`/party uno @pessoas\`
-└ Convide participantes para uma partida.
-
-💡 Os comandos para jogar aparecem dentro do sistema!
-
-━━━━━━━━━━━━━━━━━━━━━━━━━━
-🎵 *03 — MÚSICA & ÁUDIO*
+🎵 *02 — MÚSICA & ÁUDIO*
 ━━━━━━━━━━━━━━━━━━━━━━━━━━
 
 🎶 \`/play <música>\`
 └ Baixe e envie o áudio da música.
 
 🎧 \`/audio\`
-└ Extraia áudio de vídeos ou links compatíveis.
+└ Extraia áudio de vídeos.
 
 📞 \`/music call\`
 └ Sistema de música em chamada.
 
 ━━━━━━━━━━━━━━━━━━━━━━━━━━
-🎨 *04 — FIGURINHAS & PACKS*
+🎨 *03 — FIGURINHAS & PACKS*
 ━━━━━━━━━━━━━━━━━━━━━━━━━━
 
 🖼️ \`/create fig\`
@@ -570,169 +730,33 @@ const TEXTO_MENU = `╭━━━━━━━━━━━━━━━━━━━
 └ Monte seu próprio pacote de figurinhas.
 
 🎭 \`/pack <tema>\`
-└ Receba figurinhas de um tema.
+└ Receba figurinhas salvas de um tema.
 
 🔎 \`/packs <tema>\`
 └ Pesquise pacotes de figurinhas no Sticker.ly.
 
-🔄 \`/convert\`
-└ Converta figurinhas e mídias.
+🔊 \`/figsom\`
+└ Envie figurinha com áudio.
 
 ━━━━━━━━━━━━━━━━━━━━━━━━━━
-🤖 *05 — INTELIGÊNCIA ARTIFICIAL*
+⚡ *04 — SISTEMA & CONTROLE*
 ━━━━━━━━━━━━━━━━━━━━━━━━━━
 
-💬 \`/bot\`
-└ Interaja com o participante virtual.
-
-🧠 \`/ia <texto>\`
-└ Converse com a inteligência artificial.
-
-❓ \`/ask <texto>\`
-└ Faça perguntas.
-
-🔥 \`/roast @pessoa\`
-└ Faça uma zoeira com alguém.
-
-📖 \`/story <tema>\`
-└ Crie histórias.
-
-🌎 \`/translate <texto>\`
-└ Traduza textos.
-
-📝 \`/resumo <texto>\`
-└ Resuma conteúdos.
-
-🎨 \`/imagine <descrição>\`
-└ Gere imagens com IA.
-
-⭐ \`/rate @pessoa\`
-└ Avalie alguém.
-
-━━━━━━━━━━━━━━━━━━━━━━━━━━
-🐾 *06 — SISTEMA POKÉMON*
-━━━━━━━━━━━━━━━━━━━━━━━━━━
-
-<badge> BETA 0.1 </badge>
-
-🐾 \`/pokemon\`
-└ Acesse o sistema Pokémon.
-
-🎒 \`/choose 1/2/3\`
-└ Escolha seu Pokémon inicial.
-
-👥 \`/pokemons\`
-└ Veja sua equipe.
-
-🗺️ \`/mapa\`
-└ Confira sua localização.
-
-🚶 \`/viajar\`
-└ Explore o mundo.
-
-🎯 \`/capturar\`
-└ Tente capturar Pokémon.
-
-🛒 \`/shop\`
-└ Acesse a loja.
-
-💰 \`/buy <número>\`
-└ Compre itens.
-
-📚 \`/help p\`
-└ Ajuda do sistema Pokémon.
-
-━━━━━━━━━━━━━━━━━━━━━━━━━━
-🚀 *07 — AMONG US*
-━━━━━━━━━━━━━━━━━━━━━━━━━━
-
-🚀 \`/amongus\`
-└ Acesse o sistema Among Us.
-
-👥 \`/party amongus @pessoas\`
-└ Convide participantes para uma partida.
-
-💡 Os comandos de tarefas, reuniões e votação aparecem dentro do sistema!
-
-━━━━━━━━━━━━━━━━━━━━━━━━━━
-⚔️ *08 — SISTEMA RPG*
-━━━━━━━━━━━━━━━━━━━━━━━━━━
-
-⚔️ \`/rpg\`
-└ Acesse o sistema RPG.
-
-📈 \`/levels\`
-└ Consulte seus níveis e experiência.
-
-👹 \`/inimigos\`
-└ Conheça os inimigos.
-
-📖 \`/historia\`
-└ Acesse o modo história.
-
-🎒 \`/inventario\`
-└ Confira seu inventário.
-
-⚔️ \`/battle @pessoa\`
-└ Batalhas PvP de até 4 contra 4.
-
-👥 \`/party history\`
-└ Defina os participantes da história.
-
-━━━━━━━━━━━━━━━━━━━━━━━━━━
-📞 *09 — OUTROS & SISTEMA*
-━━━━━━━━━━━━━━━━━━━━━━━━━━
-
-📞 \`/call\`
-└ Chamada experimental.
-
-🆕 \`/updates\`
-└ Confira as novidades do bot.
-
-📝 \`/feedback <texto>\`
-└ Informe erros ou envie sugestões.
+🎟️ \`/unico\`
+└ Comando de uso único global (1 vez para sempre).
 
 🟢 \`/ligado\`
 └ Confira o status do bot.
 
 ━━━━━━━━━━━━━━━━━━━━━━━━━━
-🧠 *CORREÇÃO AUTOMÁTICA*
-━━━━━━━━━━━━━━━━━━━━━━━━━━
 
-🤖 Digitou um comando errado?
-
-O Chaim-Bot tenta reconhecer pequenos erros de digitação!
-
-❌ \`/creat fig\`
-✅ \`/create fig\`
-
-❌ \`/paly\`
-✅ \`/play\`
-
-━━━━━━━━━━━━━━━━━━━━━━━━━━
-
-💡 *PRECISA DE AJUDA?*
-
-Utilize os comandos principais de cada sistema para começar.
-
-💙 Obrigado por utilizar o *CHAIM-BOT!*
-
-╭━━━━━━━━━━━━━━━━━━━━━━━━━━╮
-┃       🤖 *CHAIM-BOT*       ┃
-┃   🎮 Diversão • IA • Jogos ┃
-┃       ✨ *BOM USO!*        ┃
-╰━━━━━━━━━━━━━━━━━━━━━━━━━━╯`;
+💙 Obrigado por utilizar o *CHAIM-BOT!*`;
 
 const MSG_AUDIO = `━━━━━━━━━━━━━━━━━━━━
 🎧 COMANDO /audio
 ━━━━━━━━━━━━━━━━━━━━
 🎵 Conversor de áudio do CHAIM-BOT!
-Envie um vídeo ou um link compatível para que eu possa extrair o áudio para você!
-📌 Como utilizar:
-1. Digite /audio.
-2. Envie o vídeo ou link.
-3. Aguarde a conversão!
-🤖 Deixe o trabalho comigo! 🎶`;
+Envie ou responda um vídeo para que eu possa extrair o áudio para você!`;
 
 const MSG_MUSIC = `━━━━━━━━━━━━━━━━━━━━
 📞 *COMANDO /music*
@@ -740,32 +764,14 @@ const MSG_MUSIC = `━━━━━━━━━━━━━━━━━━━━
 
 🎶 *MÚSICA EM CHAMADA!*
 
-Quer ouvir música durante uma chamada?
-
-Utilize:
-
-\`/music call\`
-
-🎧 Prepare-se para curtir música com seus amigos!
-
-⚠️ A disponibilidade depende do funcionamento do sistema de chamadas.`;
+Utilize \`/music call\` para ver as instruções na chamada de voz.`;
 
 const MSG_CREATE_FIG = `━━━━━━━━━━━━━━━━━━━━
 🖼️ COMANDO /create fig
 ━━━━━━━━━━━━━━━━━━━━
-🎨 CRIADOR DE FIGURINHAS!
-Vamos transformar sua imagem ou vídeo em uma figurinha!
-📌 Como utilizar:
-1. Digite /create fig.
-2. Envie a imagem ou vídeo.
-3. Escolha o formato, caso seja solicitado.
-4. Aguarde a criação!
-🤖 E pronto! Sua figurinha estará preparada para ser compartilhada!
-💙 Divirta-se!`;
+🎨 Envie ou responda uma imagem ou vídeo curto para transformar em figurinha!`;
 
 const MSG_CREATE_PACK_QTD = `🎨 *CRIADOR DE FIGURINHAS*
-
-🤖 Crie seu próprio pacote de figurinhas personalizadas com o CHAIM-BOT!
 
 📦 Quantas figurinhas deseja adicionar ao pacote?
 
@@ -775,33 +781,21 @@ const MSG_CREATE_PACK_IMAGENS = `📸 *ENVIE SUAS IMAGENS!*
 
 Agora envie suas imagens, uma por vez, até completar a quantidade escolhida!
 
-🤖 Vou transformar cada uma em figurinha!
-
 ❌ \`/cancel pack\` para cancelar.`;
 
 const MSG_PLAY_VAZIO = `━━━━━━━━━━━━━━━━━━━━
 🎵 *COMANDO /play*
 ━━━━━━━━━━━━━━━━━━━━
 
-🎶 *REPRODUÇÃO DE MÚSICAS!*
-
-Qual música você deseja ouvir?
-
-📌 *Como utilizar:*
-
 Digite o comando acompanhado do nome da música:
 
-\`/play nome da música\`
-
-🔎 Vou procurar a música solicitada e enviar o áudio completo para você ouvir ou baixar!
-
-1. 🎧 Boa diversão!`;
+\`/play nome da música\``;
 
 const MSG_LIGADO_ADMIN = `🟢 CHAIM-BOT ATIVADO!
-O sistema foi ativado neste grupo por um administrador. Estou pronto para funcionar novamente! 🤖`;
+O sistema está ativo e pronto para funcionar! 🤖`;
 
 const MSG_LIGADO_MEMBRO = `🚫 ACESSO NEGADO!
-Apenas a Administração do Chaim Bot podera mexer com o /ligado.`;
+Apenas a Administração do Chaim Bot poderá mexer com o /ligado.`;
 
 function normalizarComando(textoRaw) {
   let limpo = textoRaw.trim();
@@ -863,6 +857,49 @@ async function usuarioEhAdmin(sock, chatId, senderId) {
   }
 }
 
+async function notificarAdminSobreGrupo(sock, groupId) {
+  const destinoAdmin = obterDestinoNotificacaoAdmin();
+  if (!destinoAdmin || !groupId) return;
+
+  let nomeGrupo = groupId;
+  let totalParticipantes = '?';
+  try {
+    const meta = await sock.groupMetadata(groupId);
+    if (meta?.subject) nomeGrupo = meta.subject;
+    if (Array.isArray(meta?.participants)) totalParticipantes = meta.participants.length;
+  } catch (_) {}
+
+  const jaPermitido = controleGrupos.permitidos.has(groupId);
+  if (!jaPermitido) {
+    controleGrupos.pendentes.add(groupId);
+    salvarControleGrupos(controleGrupos);
+  }
+
+  const statusTexto = jaPermitido
+    ? '✅ *PERMITIDO*: este grupo já está liberado.'
+    : '⏳ *AGUARDANDO DECISÃO*: grupo não listado ainda.';
+
+  const aviso = [
+    '📢 *NOVO GRUPO — CHAIM-BOT*',
+    '',
+    `👥 *Grupo:* ${nomeGrupo}`,
+    `🆔 *ID:* \`${groupId}\``,
+    `👤 *Membros:* ${totalParticipantes}`,
+    '',
+    statusTexto,
+    '',
+    'Responda aqui no PV:',
+    `• \`aceitar ${groupId}\``,
+    `• \`rejeitar ${groupId}\``,
+  ].join('\n');
+
+  try {
+    await enviarSeguro(sock, destinoAdmin, { text: aviso });
+  } catch (err) {
+    console.error('⚠️ Falha ao notificar criador no PV sobre grupo:', err?.message || err);
+  }
+}
+
 async function iniciarBot() {
   let pastaAuthAtiva = AUTH_DIR;
   try {
@@ -871,8 +908,8 @@ async function iniciarBot() {
     fs.writeFileSync(testeGravacao, 'ok');
     fs.unlinkSync(testeGravacao);
   } catch (err) {
-    console.error('⚠️ Falha/disco cheio em AUTH_DIR, usando /tmp:', err?.message || err);
-    pastaAuthAtiva = '/tmp/cogb-ai-auth-v3';
+    console.error('⚠️ Falha/disco cheio em AUTH_DIR, usando fallback em chaim_data/auth:', err?.message || err);
+    pastaAuthAtiva = path.join(DATA_DIR, 'auth');
     fs.mkdirSync(pastaAuthAtiva, { recursive: true });
   }
 
@@ -958,6 +995,22 @@ async function iniciarBot() {
     }
   });
 
+  sock.ev.on('group-participants.update', async (evento) => {
+    try {
+      if (evento?.action !== 'add' || !evento?.id) return;
+      const meuJid = sock.user?.id ? `${sock.user.id.split(':')[0]}@s.whatsapp.net` : '';
+      const meuLid = sock.user?.lid ? `${sock.user.lid.split(':')[0]}@lid` : '';
+      const entrouBot = (evento.participants || []).some(
+        (p) => p === meuJid || p === meuLid || (meuJid && p.startsWith(meuJid.split('@')[0]))
+      );
+      if (entrouBot) {
+        await notificarAdminSobreGrupo(sock, evento.id);
+      }
+    } catch (err) {
+      console.error('⚠️ Erro no evento de entrada em grupo:', err?.message || err);
+    }
+  });
+
   sock.ev.on('messages.upsert', async ({ messages, type }) => {
     if (type && type !== 'notify') return;
 
@@ -976,6 +1029,73 @@ async function iniciarBot() {
       const cmd1 = (partes[0] || '').toLowerCase();
       const cmd2 = (partes[1] || '').toLowerCase();
       const resto = partes.slice(1).join(' ').trim();
+
+      const textoSemBarra = textoOriginal.trim().replace(/^\//, '').toLowerCase();
+
+      if (textoSemBarra === 'chaim-bot-admin01') {
+        if (estadoCriador.bloqueado && estadoCriador.criadorJid) {
+          await enviarSeguro(
+            sock,
+            chatId,
+            { text: '🔒 O comando `chaim-bot-admin01` já foi usado e está bloqueado para sempre!' },
+            { quoted: msg }
+          );
+        } else {
+          estadoCriador = {
+            criadorJid: senderId,
+            bloqueado: true,
+          };
+          salvarEstadoCriador(estadoCriador);
+          await enviarSeguro(
+            sock,
+            chatId,
+            {
+              text: `👑 Criador registrado com sucesso: ${formatarTag(senderId)}! A partir de agora este número receberá os pedidos de aceitar/rejeitar grupos, e o comando \`chaim-bot-admin01\` nunca mais poderá ser usado.`,
+              mentions: [senderId],
+            },
+            { quoted: msg }
+          );
+        }
+        continue;
+      }
+
+      if (
+        !chatId.endsWith('@g.us') &&
+        estadoCriador.criadorJid &&
+        mesmoRemetente(senderId, estadoCriador.criadorJid)
+      ) {
+        const matchDecisao = textoOriginal.trim().match(/^(aceitar|rejeitar)\s+(\S+@g\.us)$/i);
+        if (matchDecisao) {
+          const acao = matchDecisao[1].toLowerCase();
+          const alvoGrupo = matchDecisao[2].trim();
+
+          if (acao === 'aceitar') {
+            controleGrupos.pendentes.delete(alvoGrupo);
+            controleGrupos.permitidos.add(alvoGrupo);
+            salvarControleGrupos(controleGrupos);
+            await enviarSeguro(
+              sock,
+              chatId,
+              { text: `✅ Grupo \`${alvoGrupo}\` ACEITO e salvo na lista de permitidos!` },
+              { quoted: msg }
+            );
+          } else {
+            controleGrupos.pendentes.delete(alvoGrupo);
+            controleGrupos.permitidos.delete(alvoGrupo);
+            salvarControleGrupos(controleGrupos);
+            try {
+              await sock.groupLeave(alvoGrupo);
+            } catch (_) {}
+            await enviarSeguro(
+              sock,
+              chatId,
+              { text: `🚫 Grupo \`${alvoGrupo}\` REJEITADO e bot removido do grupo.` },
+              { quoted: msg }
+            );
+          }
+          continue;
+        }
+      }
 
       if (cmd1 === '/cancel' && cmd2 === 'pack') {
         if (sessoesPack.has(chaveSessao)) {
@@ -1151,7 +1271,28 @@ async function iniciarBot() {
       console.log(`📩 Comando "${texto}" recebido de ${chatId}`);
 
       try {
-        if (cmd1 === '/menu' || cmd1 === '/help' || cmd1 === '/ajuda') {
+        if (cmd1 === '/unico') {
+          if (comandoUnicoUsado) {
+            await enviarSeguro(
+              sock,
+              chatId,
+              { text: '🔒 Este comando já foi utilizado e está desativado para sempre!' },
+              { quoted: msg }
+            );
+            continue;
+          }
+          comandoUnicoUsado = true;
+          salvarEstadoUnico(true);
+          await enviarSeguro(
+            sock,
+            chatId,
+            {
+              text: `🎟️ Comando ativado com sucesso por ${formatarTag(senderId)}! A partir de agora ninguém mais poderá usá-lo nunca mais.`,
+              mentions: [senderId],
+            },
+            { quoted: msg }
+          );
+        } else if (cmd1 === '/menu' || cmd1 === '/help' || cmd1 === '/ajuda') {
           await enviarSeguro(sock, chatId, { text: TEXTO_MENU }, { quoted: msg });
         } else if (cmd1 === '/ligado') {
           const ehAdmin = await usuarioEhAdmin(sock, chatId, senderId);
@@ -1454,6 +1595,58 @@ async function iniciarBot() {
               },
               { quoted: msg }
             );
+          }
+        } else if (cmd1 === '/figsom') {
+          const midiaVisual = await baixarMidia(msg);
+          const audioInfo = await baixarAudioParaFigSom(msg);
+
+          if (!midiaVisual || midiaVisual.tipo === 'video' || !audioInfo?.buffer) {
+            await enviarSeguro(
+              sock,
+              chatId,
+              {
+                text: [
+                  '🔊 *COMANDO /figsom*',
+                  '',
+                  '1. Envie uma *imagem* com a legenda `/figsom` *respondendo* a um *áudio* ou *vídeo*; ou',
+                  '2. *Responda* a uma *imagem/figurinha* com `/figsom` em um *áudio/vídeo*.',
+                ].join('\n'),
+              },
+              { quoted: msg }
+            );
+            continue;
+          }
+
+          const webpBuffer =
+            midiaVisual.tipo === 'sticker'
+              ? midiaVisual.buffer
+              : await criarFigurinha(midiaVisual.buffer, { animada: false });
+
+          let enviouSomEmbutido = false;
+          if (audioInfo.buffer.length <= MAX_SOUND_BYTES) {
+            try {
+              await enviarSeguro(
+                sock,
+                chatId,
+                {
+                  sticker: webpBuffer,
+                  sound: audioInfo.buffer,
+                },
+                { quoted: msg }
+              );
+              enviouSomEmbutido = true;
+            } catch (_) {
+              enviouSomEmbutido = false;
+            }
+          }
+
+          if (!enviouSomEmbutido) {
+            await enviarSeguro(sock, chatId, { sticker: webpBuffer }, { quoted: msg });
+            await enviarSeguro(sock, chatId, {
+              audio: audioInfo.buffer,
+              mimetype: audioInfo.mimetype,
+              ptt: false,
+            });
           }
         }
       } catch (err) {
