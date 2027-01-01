@@ -806,4 +806,61 @@ async function iniciarBot() {
     if (connection === 'close') {
       const statusCode = lastDisconnect?.error?.output?.statusCode;
       const motivo = DisconnectReason[statusCode] || statusCode || 'desconhecido';
-      const deslogado = statusCode === DisconnectReason.logged
+      const deslogado = statusCode === DisconnectReason.loggedOut;
+
+      console.warn(`🔌 Conexão encerrada (${motivo}). Deslogado: ${deslogado}`);
+
+      if (!deslogado && !reconectando) {
+        reconectando = true;
+        setTimeout(() => {
+          reconectando = false;
+          iniciarBot().catch((err) => console.error('❌ Falha ao reconectar:', err.message));
+        }, 4000);
+      } else if (deslogado) {
+        console.log('⚠️ Sessão encerrada. Limpe ./auth_info se precisar parear um novo QR Code.');
+      }
+    }
+  });
+
+  sock.ev.on('messages.upsert', async ({ messages, type }) => {
+    if (type !== 'notify') return;
+    for (const msg of messages) {
+      try {
+        await tratarMensagem(sock, msg);
+      } catch (err) {
+        console.error('❌ Erro ao processar mensagem:', err.message);
+      }
+    }
+  });
+
+  sock.ev.on('groups.upsert', async (grupos) => {
+    for (const grupo of grupos) {
+      try {
+        await notificarAdminSobreGrupo(sock, grupo);
+      } catch (err) {
+        console.error('❌ Erro ao notificar admin em groups.upsert:', err.message);
+      }
+    }
+  });
+
+  sock.ev.on('group-participants.update', async (evento) => {
+    if (evento.action !== 'add') return;
+    const meId = normalizarNumero(sock.user?.id || '');
+    const botEntrou = (evento.participants || []).some(
+      (p) => normalizarNumero(p) === meId
+    );
+    if (!botEntrou) return;
+
+    try {
+      const metadata = await sock.groupMetadata(evento.id);
+      await notificarAdminSobreGrupo(sock, metadata);
+    } catch (err) {
+      console.error('❌ Erro ao obter metadados do novo grupo:', err.message);
+    }
+  });
+}
+
+iniciarBot().catch((err) => {
+  console.error('❌ Erro fatal ao iniciar o CHAIM-BOT:', err);
+  process.exit(1);
+});
