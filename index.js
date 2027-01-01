@@ -160,6 +160,19 @@ function apagarTempSeguro(caminho) {
   } catch (_) {}
 }
 
+function limparArquivosPorPrefixo(baseTemp, arquivoExtra = null) {
+  apagarTempSeguro(arquivoExtra);
+  if (!baseTemp) return;
+  try {
+    const prefixo = path.basename(baseTemp);
+    for (const arq of fs.readdirSync(os.tmpdir())) {
+      if (arq.startsWith(prefixo)) {
+        apagarTempSeguro(path.join(os.tmpdir(), arq));
+      }
+    }
+  } catch (_) {}
+}
+
 async function baixarBufferMidia(url, timeoutMs = 15000, maxBytes = 15 * 1024 * 1024) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
@@ -398,7 +411,7 @@ async function enviarGifInteracao(sock, chatJid, msg, termoGiphy, legenda, menco
 }
 
 // ======================================================
-// /PLAY COM YT-DLP + FFMPEG
+// /PLAY COM YT-DLP + FFMPEG (ARQUIVO TEMPORÁRIO LEVE)
 // ======================================================
 async function baixarAudioYoutube(consulta) {
   const busca = await yts(consulta);
@@ -410,57 +423,42 @@ async function baixarAudioYoutube(consulta) {
   const baseTemp = criarTempPath('');
   const arquivoSaidaMp3 = `${baseTemp}.mp3`;
 
-  try {
-    await execFileAsync(
-      'yt-dlp',
-      [
-        '-x',
-        '--audio-format',
-        'mp3',
-        '--audio-quality',
-        '5',
-        '--no-warnings',
-        '--no-check-certificates',
-        '-o',
-        `${baseTemp}.%(ext)s`,
-        video.url,
-      ],
-      { timeout: 120000 }
-    );
+  await execFileAsync(
+    'yt-dlp',
+    [
+      '-x',
+      '--audio-format',
+      'mp3',
+      '--audio-quality',
+      '6',
+      '--no-playlist',
+      '--no-warnings',
+      '--no-check-certificates',
+      '-o',
+      `${baseTemp}.%(ext)s`,
+      video.url,
+    ],
+    { timeout: 120000 }
+  );
 
-    const candidato = fs.existsSync(arquivoSaidaMp3)
-      ? arquivoSaidaMp3
-      : fs
-          .readdirSync(os.tmpdir())
-          .map((f) => path.join(os.tmpdir(), f))
-          .find((p) => p.startsWith(baseTemp) && fs.existsSync(p));
+  const candidato = fs.existsSync(arquivoSaidaMp3)
+    ? arquivoSaidaMp3
+    : fs
+        .readdirSync(os.tmpdir())
+        .map((f) => path.join(os.tmpdir(), f))
+        .find((p) => p.startsWith(baseTemp) && fs.existsSync(p));
 
-    if (!candidato) {
-      throw new Error('Arquivo de áudio não foi gerado pelo yt-dlp.');
-    }
-
-    const bufferAudio = fs.readFileSync(candidato);
-    if (!bufferAudio.length) {
-      throw new Error('Buffer de áudio vazio.');
-    }
-
-    return {
-      titulo: video.title,
-      duracao: video.timestamp || '',
-      url: video.url,
-      bufferAudio,
-    };
-  } finally {
-    apagarTempSeguro(arquivoSaidaMp3);
-    try {
-      const prefixo = path.basename(baseTemp);
-      for (const arq of fs.readdirSync(os.tmpdir())) {
-        if (arq.startsWith(prefixo)) {
-          apagarTempSeguro(path.join(os.tmpdir(), arq));
-        }
-      }
-    } catch (_) {}
+  if (!candidato) {
+    throw new Error('Arquivo de áudio não foi gerado pelo yt-dlp.');
   }
+
+  return {
+    titulo: video.title,
+    duracao: video.timestamp || '',
+    url: video.url,
+    caminhoAudio: candidato,
+    baseTemp,
+  };
 }
 
 // ======================================================
@@ -1032,13 +1030,14 @@ async function tratarMensagem(sock, msg) {
         return;
       }
 
+      let resultado = null;
       try {
-        const resultado = await baixarAudioYoutube(argumentos);
+        resultado = await baixarAudioYoutube(argumentos);
         await enviarSeguro(
           sock,
           chatJid,
           {
-            audio: resultado.bufferAudio,
+            audio: { url: resultado.caminhoAudio },
             mimetype: 'audio/mpeg',
             ptt: false,
           },
@@ -1056,6 +1055,10 @@ async function tratarMensagem(sock, msg) {
           },
           { quoted: msg }
         );
+      } finally {
+        if (resultado) {
+          limparArquivosPorPrefixo(resultado.baseTemp, resultado.caminhoAudio);
+        }
       }
       break;
     }
@@ -1257,10 +1260,11 @@ async function tratarMensagem(sock, msg) {
 }
 
 // ======================================================
-// CONEXÃO BAILEYS (EXCLUSIVAMENTE POR QR CODE)
+// CONEXÃO BAILEYS (SEM REGERAR QR EM SESSÃO JÁ REGISTRADA)
 // ======================================================
 let reconectando = false;
 let timerReconexao = null;
+let jaExibiuQrNestaExecucao = false;
 
 async function iniciarBot() {
   if (timerReconexao) {
@@ -1270,6 +1274,7 @@ async function iniciarBot() {
 
   const { state, saveCreds } = await useMultiFileAuthState(AUTH_DIR);
   const { version } = await fetchLatestBaileysVersion();
+  const sessaoJaRegistrada = Boolean(state?.creds?.registered);
 
   const sock = makeWASocket({
     version,
@@ -1290,14 +1295,22 @@ async function iniciarBot() {
     const { connection, lastDisconnect, qr } = update;
 
     if (qr) {
-      const linkQr = `https://api.qrserver.com/v1/create-qr-code/?size=300x300&data=${encodeURIComponent(qr)}`;
-      console.log('📱 Escaneie o QR Code no link abaixo ou no WhatsApp:');
-      console.log('🔗 Link do QR Code:', linkQr);
-      qrcode.generate(qr, { small: true });
+      if (sessaoJaRegistrada || reconectando) {
+        console.warn(
+          '⚠️ QR recebido com sessão já registrada ou em reconexão; ignorando reemissão automática de QR.'
+        );
+      } else if (!jaExibiuQrNestaExecucao) {
+        jaExibiuQrNestaExecucao = true;
+        const linkQr = `https://api.qrserver.com/v1/create-qr-code/?size=300x300&data=${encodeURIComponent(qr)}`;
+        console.log('📱 Escaneie o QR Code no link abaixo ou no WhatsApp:');
+        console.log('🔗 Link do QR Code:', linkQr);
+        qrcode.generate(qr, { small: true });
+      }
     }
 
     if (connection === 'open') {
       reconectando = false;
+      jaExibiuQrNestaExecucao = false;
       if (timerReconexao) {
         clearTimeout(timerReconexao);
         timerReconexao = null;
@@ -1314,6 +1327,7 @@ async function iniciarBot() {
 
       if (deslogado) {
         reconectando = false;
+        jaExibiuQrNestaExecucao = false;
         console.log('⚠️ Sessão encerrada. Limpe o diretório de sessão se precisar parear um novo QR Code.');
         return;
       }
