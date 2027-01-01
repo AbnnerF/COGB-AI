@@ -873,6 +873,7 @@ async function iniciarBot() {
     if (qr) {
       console.log('📱 Escaneie o QR Code abaixo no WhatsApp:');
       qrcode.generate(qr, { small: true });
+      console.log('QR_TEXTO:', qr);
     }
 
     if (connection === 'open') {
