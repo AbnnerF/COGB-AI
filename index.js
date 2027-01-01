@@ -871,9 +871,10 @@ async function iniciarBot() {
     const { connection, lastDisconnect, qr } = update;
 
     if (qr) {
-      console.log('📱 Escaneie o QR Code abaixo no WhatsApp:');
+      const linkQr = `https://api.qrserver.com/v1/create-qr-code/?size=300x300&data=${encodeURIComponent(qr)}`;
+      console.log('📱 Escaneie o QR Code no link abaixo ou no WhatsApp:');
+      console.log('🔗 Link do QR Code:', linkQr);
       qrcode.generate(qr, { small: true });
-      console.log('QR_TEXTO:', qr);
     }
 
     if (connection === 'open') {
