@@ -954,6 +954,14 @@ async function iniciarBot() {
   });
 }
 
+process.on('uncaughtException', (err) => {
+  console.error('❌ Erro não capturado (uncaughtException):', err?.message || err);
+});
+
+process.on('unhandledRejection', (motivo) => {
+  console.error('❌ Promessa rejeitada sem tratamento:', motivo?.message || motivo);
+});
+
 iniciarBot().catch((err) => {
   console.error('❌ Erro fatal ao iniciar o CHAIM-BOT:', err);
   process.exit(1);
