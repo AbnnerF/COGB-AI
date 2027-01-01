@@ -37,6 +37,9 @@ const GRUPOS_FILE = path.join(DATA_DIR, 'grupos_controle.json');
 const GIPHY_API_KEY = process.env.GIPHY_API_KEY || '';
 const PREFIXOS = ['/', '!', '.'];
 
+console.log('📁 AUTH_DIR ativo:', AUTH_DIR);
+console.log('📁 DATA_DIR ativo:', DATA_DIR);
+
 // ======================================================
 // PERSISTÊNCIA DE DADOS (CRIADOR E GRUPOS)
 // ======================================================
@@ -906,7 +909,7 @@ async function iniciarBot() {
 
       if (deslogado) {
         reconectando = false;
-        console.log('⚠️ Sessão encerrada. Limpe /tmp/auth_info se precisar parear um novo QR Code.');
+        console.log('⚠️ Sessão encerrada. Limpe o diretório de sessão se precisar parear um novo QR Code.');
         return;
       }
 
@@ -960,14 +963,14 @@ async function iniciarBot() {
 }
 
 process.on('uncaughtException', (err) => {
-  console.error('❌ Erro não capturado (uncaughtException):', err?.message || err);
+  console.error('❌ uncaughtException:', err?.stack || err);
 });
 
 process.on('unhandledRejection', (motivo) => {
-  console.error('❌ Promessa rejeitada sem tratamento:', motivo?.message || motivo);
+  console.error('❌ unhandledRejection:', motivo?.stack || motivo);
 });
 
 iniciarBot().catch((err) => {
-  console.error('❌ Erro fatal ao iniciar o CHAIM-BOT:', err);
+  console.error('❌ Erro fatal ao iniciar o CHAIM-BOT:', err?.stack || err);
   process.exit(1);
 });
