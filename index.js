@@ -916,7 +916,7 @@ async function iniciarBot() {
           reconectando = false;
           timerReconexao = null;
           iniciarBot().catch((err) => console.error('❌ Falha ao reconectar:', err.message));
-        }, 4000);
+        }, 12000);
       }
     }
   });
