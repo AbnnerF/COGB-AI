@@ -869,6 +869,11 @@ async function iniciarBot() {
     logger: pino({ level: 'silent' }),
     printQRInTerminal: false,
     browser: ['CHAIM-BOT', 'Desktop', '2.0.0'],
+    markOnlineOnConnect: false,
+    syncFullHistory: false,
+    recentMessageCache: {
+      maxMessages: 50,
+    },
   });
 
   sock.ev.on('creds.update', saveCreds);
